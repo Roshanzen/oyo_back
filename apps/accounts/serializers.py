@@ -50,6 +50,8 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         # Custom claims
         token['user_id'] = str(user.id)
         token['email'] = user.email
+        if getattr(user, 'username', None):
+            token['username'] = user.username
         token['role'] = user.role
         token['first_name'] = user.first_name
         token['last_name'] = user.last_name
@@ -109,7 +111,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
                 phone_queries.extend([cleaned_phone, f"+977{cleaned_phone}", f"+977 {cleaned_phone}", f"977{cleaned_phone}"])
 
             target_user = User.objects.filter(
-                Q(email__iexact=raw_id) | Q(phone_number__in=phone_queries)
+                Q(username__iexact=raw_id) | Q(email__iexact=raw_id) | Q(phone_number__in=phone_queries)
             ).first()
 
         if not target_user:
@@ -152,6 +154,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
         data['user'] = {
             'id': str(user.id),
             'email': user.email,
+            'username': user.username,
             'full_name': user.full_name,
             'role': user.role,
             'is_verified': user.is_verified,
@@ -286,6 +289,7 @@ class CustomerRegistrationSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         email = validated_data['email']
+        username = (validated_data.get('username') or '').strip().lower() or None
         phone_number = validated_data.get('phone_number')
         first_name = validated_data.get('first_name', '')
         last_name = validated_data.get('last_name', '')
@@ -330,6 +334,7 @@ class VendorRegistrationSerializer(serializers.Serializer):
     phone_or_email = serializers.CharField(required=False, allow_blank=True, max_length=150)
     phone = serializers.CharField(required=False, allow_blank=True, max_length=50)
     email = serializers.CharField(required=False, allow_blank=True, max_length=150)
+    username = serializers.CharField(required=False, allow_blank=True, max_length=64)
     password = serializers.CharField(required=False, allow_blank=True, write_only=True, min_length=6)
     pan_vat_number = serializers.CharField(required=False, allow_blank=True, max_length=50)
 
@@ -344,19 +349,27 @@ class VendorRegistrationSerializer(serializers.Serializer):
             raise serializers.ValidationError({'store_name': 'Store / business name is required.'})
         attrs['store_name'] = store
 
+        username = (attrs.get('username') or '').strip().lower()
+        if username:
+            if not re.match(r'^[a-zA-Z0-9_.-]{3,30}$', username):
+                raise serializers.ValidationError({'username': 'Username must be 3-30 characters and contain only letters, numbers, dots, hyphens, or underscores.'})
+            if User.objects.filter(username__iexact=username).exists():
+                raise serializers.ValidationError({'username': 'This username is already taken. Please choose another.'})
+            attrs['username'] = username
+
         raw_contact = (attrs.get('email_or_phone') or attrs.get('phone_or_email') or attrs.get('email') or attrs.get('phone') or '').strip()
-        if not raw_contact:
-            raise serializers.ValidationError({'email_or_phone': 'Email address or mobile phone number is required.'})
+        if not raw_contact and not username:
+            raise serializers.ValidationError({'email_or_phone': 'Username, email address, or mobile phone number is required.'})
 
         email = ''
         phone_number = None
-        if '@' in raw_contact:
+        if raw_contact and '@' in raw_contact:
             email = raw_contact.lower()
             attrs['email'] = email
             if attrs.get('phone'):
                 phone_number = normalize_phone_number(attrs.get('phone'))
                 attrs['phone_number'] = phone_number
-        else:
+        elif raw_contact:
             phone_number = normalize_phone_number(raw_contact)
             attrs['phone_number'] = phone_number
             if attrs.get('email') and '@' in attrs.get('email'):
@@ -365,6 +378,10 @@ class VendorRegistrationSerializer(serializers.Serializer):
             else:
                 email = f"vendor_{phone_number}@phone.oyopasal.com"
                 attrs['email'] = email
+        else:
+            attrs['email'] = f"{username}@seller.oyopasal.local"
+            if attrs.get('phone'):
+                attrs['phone_number'] = normalize_phone_number(attrs.get('phone'))
 
         pwd = attrs.get('password')
         if not pwd:
@@ -388,6 +405,7 @@ class VendorRegistrationSerializer(serializers.Serializer):
         category = validated_data['store_category']
         store_address = validated_data['store_address']
         email = validated_data['email']
+        username = (validated_data.get('username') or '').strip().lower() or None
         phone_number = validated_data.get('phone_number')
         password = validated_data['password']
         pan_vat = validated_data.get('pan_vat_number', '').strip()
@@ -409,10 +427,13 @@ class VendorRegistrationSerializer(serializers.Serializer):
                 user.last_name = last_name
                 if not user.phone_number and phone_number:
                     user.phone_number = phone_number
+                if username and not user.username:
+                    user.username = username
                 user.save()
             else:
                 user = User.objects.create_user(
                     email=email,
+                    username=username,
                     phone_number=phone_number,
                     first_name=first_name,
                     last_name=last_name,
@@ -614,12 +635,12 @@ class UserDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            'id', 'email', 'phone_number', 'first_name', 'last_name',
+            'id', 'email', 'username', 'phone_number', 'first_name', 'last_name',
             'full_name', 'role', 'is_verified', 'is_vendor', 'avatar_url',
             'created_at', 'profile', 'vendor', 'has_vendor_access',
             'rider', 'has_rider_access', 'is_rider'
         ]
-        read_only_fields = ['id', 'email', 'role', 'is_verified', 'is_vendor', 'created_at']
+        read_only_fields = ['id', 'email', 'username', 'role', 'is_verified', 'is_vendor', 'created_at']
 
     def get_is_vendor(self, obj):
         return getattr(obj, 'is_vendor', False)

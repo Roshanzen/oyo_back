@@ -5,12 +5,11 @@ import requests
 from decimal import Decimal
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
-from django.core.validators import validate_email
-from django.core.exceptions import ValidationError
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django.utils.html import escape
 
+from apps.notifications.email import resolve_vendor_notification_email
 from apps.notifications.models import VendorOrderNotificationLog
 from apps.orders.models import Order, VendorSubOrder, OrderStatus
 
@@ -94,7 +93,7 @@ class VendorOrderNotificationService:
         results = []
         try:
             # 1. Fetch Order with complete vendor hierarchy
-            if isinstance(order_or_id, (str, int)):
+            if not isinstance(order_or_id, Order):
                 try:
                     order = Order.objects.select_related('customer').prefetch_related(
                         'suborders',
@@ -133,8 +132,20 @@ class VendorOrderNotificationService:
             # Extract snapshot customer address info safely
             snap = order.shipping_address_snapshot if isinstance(order.shipping_address_snapshot, dict) else {}
             customer = order.customer
-            cust_name = snap.get('recipient_name') or (getattr(customer, 'first_name', '') + ' ' + getattr(customer, 'last_name', '')).strip() or 'Customer'
-            cust_phone = snap.get('recipient_phone') or getattr(customer, 'phone_number', '') or ''
+            cust_name = (
+                snap.get('recipient_name')
+                or getattr(customer, 'full_name', '')
+                or (f"{getattr(customer, 'first_name', '')} {getattr(customer, 'last_name', '')}".strip() if customer else '')
+                or (getattr(customer, 'email', '') if customer else '')
+                or 'Customer'
+            )
+            cust_phone = (
+                getattr(order, 'delivery_phone', '')
+                or snap.get('recipient_phone')
+                or snap.get('phone')
+                or (getattr(customer, 'phone_number', '') if customer else '')
+                or ''
+            )
 
             # Format human-readable address
             addr_parts = [
@@ -159,9 +170,8 @@ class VendorOrderNotificationService:
 
                 store_name = (store.name if store and store.name else None) or vendor.business_name or 'Valued Merchant'
 
-                # Resolve trusted vendor email from backend relationship
-                recipient_email = (store.contact_email if store and store.contact_email else None) or (vendor.user.email if vendor.user and vendor.user.email else None)
-                recipient_email = (recipient_email or '').strip().lower()
+                # Resolve real vendor email: store.notification_email -> vendor.user.email -> store.contact_email
+                recipient_email = resolve_vendor_notification_email(store, vendor)
 
                 idempotency_key = f"VNOTIF_{order.order_number}_{sub_order.sub_order_number}"
 
@@ -177,39 +187,17 @@ class VendorOrderNotificationService:
                     })
                     continue
 
-                # Validate email syntax
-                is_email_valid = True
                 if not recipient_email:
-                    is_email_valid = False
-                else:
-                    try:
-                        validate_email(recipient_email)
-                    except ValidationError:
-                        is_email_valid = False
-
-                if not is_email_valid:
-                    error_msg = f"Vendor '{store_name}' has no valid email address configured (found: '{recipient_email}')."
-                    logger.error(error_msg)
-                    VendorOrderNotificationLog.objects.update_or_create(
-                        idempotency_key=idempotency_key,
-                        defaults={
-                            'order': order,
-                            'sub_order': sub_order,
-                            'vendor': vendor,
-                            'store': store,
-                            'recipient_email': recipient_email or 'invalid-vendor-email@oyopasal.local',
-                            'subject': f"New Order Received – Order #{sub_order.sub_order_number}",
-                            'status': VendorOrderNotificationLog.NotificationStatus.FAILED,
-                            'error_message': error_msg,
-                            'items_count': sub_order.items.count(),
-                            'vendor_subtotal': sub_order.subtotal,
-                        }
+                    logger.info(
+                        "Skipping vendor email notification for store '%s' (%s): no real notification email configured.",
+                        store_name,
+                        sub_order.sub_order_number,
                     )
                     results.append({
                         'sub_order_number': sub_order.sub_order_number,
                         'vendor': vendor.business_name,
-                        'status': 'FAILED',
-                        'error': error_msg
+                        'status': 'SKIPPED_NO_EMAIL',
+                        'skipped': True,
                     })
                     continue
 

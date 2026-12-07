@@ -1,3 +1,4 @@
+import re
 from rest_framework import serializers
 from apps.vendors.models import (
     SellerApplication,
@@ -8,11 +9,19 @@ from apps.vendors.models import (
 
 
 class SellerApplicationCreateSerializer(serializers.ModelSerializer):
+    email = serializers.EmailField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True, max_length=64)
+    password = serializers.CharField(required=False, allow_blank=True, write_only=True, min_length=6)
+    confirm_password = serializers.CharField(required=False, allow_blank=True, write_only=True)
+
     class Meta:
         model = SellerApplication
         fields = [
             'full_name',
+            'username',
             'email',
+            'password',
+            'confirm_password',
             'phone',
             'alt_phone',
             'business_name',
@@ -35,18 +44,51 @@ class SellerApplicationCreateSerializer(serializers.ModelSerializer):
             'declaration_confirmed',
         ]
 
+    def validate_username(self, value):
+        cleaned = (value or '').strip().lower()
+        if cleaned and not re.match(r'^[a-zA-Z0-9_.-]{3,30}$', cleaned):
+            raise serializers.ValidationError(
+                'Username must be 3-30 characters and contain only letters, numbers, dots, hyphens, or underscores.'
+            )
+        return cleaned
+
     def validate_email(self, value):
-        return value.strip().lower()
+        return (value or '').strip().lower()
 
     def validate_declaration_confirmed(self, value):
         if not value:
             raise serializers.ValidationError("You must confirm that submitted information is accurate and agree to seller terms.")
         return value
 
+    def validate(self, attrs):
+        username = (attrs.get('username') or '').strip().lower()
+        email = (attrs.get('email') or '').strip().lower()
+        password = attrs.get('password') or ''
+        confirm_password = attrs.get('confirm_password') or ''
+
+        if not username and not email:
+            raise serializers.ValidationError({'username': 'Please choose a store username (or provide an email address).'})
+
+        if username and not password:
+            raise serializers.ValidationError({'password': 'A password (minimum 6 characters) is required for store login.'})
+
+        if password and confirm_password and password != confirm_password:
+            raise serializers.ValidationError({'confirm_password': 'Passwords do not match.'})
+
+        return attrs
+
 
 class SellerApplicationTrackSerializer(serializers.Serializer):
     application_number = serializers.CharField(max_length=64, required=True)
-    email = serializers.EmailField(required=True)
+    email = serializers.CharField(max_length=150, required=False, allow_blank=True)
+    username = serializers.CharField(max_length=64, required=False, allow_blank=True)
+    identifier = serializers.CharField(max_length=150, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        lookup = (attrs.get('identifier') or attrs.get('username') or attrs.get('email') or '').strip()
+        if not lookup:
+            raise serializers.ValidationError({'identifier': 'Please enter your username or email address.'})
+        return attrs
 
 
 class SellerApplicationAuditSerializer(serializers.ModelSerializer):
@@ -71,12 +113,15 @@ class SellerApplicationAuditSerializer(serializers.ModelSerializer):
 
 
 class SellerApplicationListSerializer(serializers.ModelSerializer):
+    has_credentials = serializers.SerializerMethodField()
+
     class Meta:
         model = SellerApplication
         fields = [
             'id',
             'application_number',
             'full_name',
+            'username',
             'email',
             'phone',
             'business_name',
@@ -84,21 +129,29 @@ class SellerApplicationListSerializer(serializers.ModelSerializer):
             'province',
             'district',
             'status',
+            'has_credentials',
             'created_at',
             'reviewed_at',
         ]
+
+    def get_has_credentials(self, obj):
+        return bool(obj.username and obj.password_hash)
 
 
 class SellerApplicationDetailSerializer(serializers.ModelSerializer):
     audit_logs = SellerApplicationAuditSerializer(many=True, read_only=True)
     reviewed_by_email = serializers.SerializerMethodField()
+    has_credentials = serializers.SerializerMethodField()
 
     class Meta:
         model = SellerApplication
-        fields = '__all__'
+        exclude = ['password_hash']
 
     def get_reviewed_by_email(self, obj):
         return obj.reviewed_by.email if obj.reviewed_by else None
+
+    def get_has_credentials(self, obj):
+        return bool(obj.username and obj.password_hash)
 
 
 class AdminApplicationStatusUpdateSerializer(serializers.Serializer):

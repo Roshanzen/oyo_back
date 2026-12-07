@@ -4,7 +4,7 @@ import time
 import uuid
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse
-from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 
 
 class ImageKitService:
@@ -35,14 +35,13 @@ class ImageKitService:
         expire = int(time.time()) + expire_seconds
 
         if not private_key:
-            # Safe mock signature for dev/testing when keys are not configured
-            signature = hashlib.sha1(f"{token}{expire}mock_key".encode('utf-8')).hexdigest()
-        else:
-            signature = hmac.new(
-                private_key.encode('utf-8'),
-                f"{token}{expire}".encode('utf-8'),
-                hashlib.sha1
-            ).hexdigest()
+            raise ImproperlyConfigured('IMAGEKIT_PRIVATE_KEY is not configured.')
+
+        signature = hmac.new(
+            private_key.encode('utf-8'),
+            f"{token}{expire}".encode('utf-8'),
+            hashlib.sha1
+        ).hexdigest()
 
         return {
             "token": token,

@@ -54,8 +54,8 @@ DATABASES = {
 }
 
 # Production Secret Key Verification
-if not SECRET_KEY or 'change' in SECRET_KEY.lower():
-    raise ValueError("CRITICAL PRODUCTION SECURITY ERROR: A cryptographically secure non-default SECRET_KEY must be provided.")
+if not SECRET_KEY or 'change' in SECRET_KEY.lower() or len(SECRET_KEY) < 64:
+    raise ValueError("CRITICAL PRODUCTION SECURITY ERROR: A cryptographically secure non-default SECRET_KEY (>=64 chars) must be provided.")
 
 # Sentry SDK Error Tracking
 SENTRY_DSN = os.getenv('SENTRY_DSN')

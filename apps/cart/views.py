@@ -258,8 +258,47 @@ class ValidateCheckoutView(APIView):
                     'authoritative_cart': CartSerializer(cart).data
                 }, status=status.HTTP_400_BAD_REQUEST)
 
-        # Express Delivery Zone Radius Validation
+        # Express Delivery Zone Radius & Delivery Phone Validation
         data = request.data or {}
+        if any(k in data for k in ('delivery_phone', 'phone_number', 'recipient_phone', 'phone', 'require_phone', 'address_id', 'shipping_address', 'delivery_address')):
+            from apps.common.phone_utils import normalize_nepal_delivery_phone
+            addr_dict = data.get('shipping_address') or data.get('delivery_address') or {}
+            raw_phone = (
+                data.get('delivery_phone')
+                or data.get('phone_number')
+                or data.get('recipient_phone')
+                or data.get('phone')
+                or (
+                    (
+                        addr_dict.get('recipient_phone')
+                        or addr_dict.get('phone')
+                        or addr_dict.get('phone_number')
+                    )
+                    if isinstance(addr_dict, dict)
+                    else ''
+                )
+            )
+            if not raw_phone and data.get('address_id') and getattr(request.user, 'is_authenticated', False):
+                try:
+                    from apps.customers.models import Address
+                    addr_obj = Address.objects.filter(id=data.get('address_id'), customer__user=request.user).first()
+                    if addr_obj:
+                        raw_phone = addr_obj.recipient_phone or ''
+                except Exception:
+                    pass
+            if not raw_phone and getattr(request.user, 'is_authenticated', False):
+                raw_phone = getattr(request.user, 'phone_number', '') or ''
+            if not normalize_nepal_delivery_phone(raw_phone):
+                return Response({
+                    'valid': False,
+                    'message': 'Please enter a valid mobile number for delivery',
+                    'error': {
+                        'code': 'INVALID_DELIVERY_PHONE',
+                        'message': 'Please enter a valid mobile number for delivery'
+                    },
+                    'authoritative_cart': CartSerializer(cart).data
+                }, status=status.HTTP_400_BAD_REQUEST)
+
         deliv_opt = data.get('delivery_option') or data.get('deliveryOption')
         if (deliv_opt or '').upper() in ['EXPRESS', 'EXPRESS_12_MINS', 'INSTANT']:
             cust_lat = data.get('latitude') or data.get('lat')

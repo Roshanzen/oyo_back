@@ -616,7 +616,11 @@ class CouponApplyView(APIView):
             'discount_amount': float(discount)
         }
         cart_data['discount_amount'] = float(discount)
-        cart_data['total'] = max(0.0, float(subtotal + Decimal(str(cart_data['delivery_fee'])) - discount))
+        cart_data['delivery_fee'] = 0.0
+        cart_data['tax_total'] = 0.0
+        cart_data['tax'] = 0.0
+        cart_data['handling_fee'] = 0.0
+        cart_data['total'] = max(0.0, float(subtotal - discount))
 
         return Response({
             'success': True,

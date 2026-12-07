@@ -82,12 +82,21 @@ class EsewaGateway(BasePaymentGateway):
         txn_uuid = callback_data.get('transaction_uuid', payment.transaction_reference)
         total_amount = callback_data.get('total_amount', f"{payment.amount:.2f}")
 
-        # Verify signature if present
-        if signature:
-            message = f"total_amount={total_amount},transaction_uuid={txn_uuid},product_code={self.merchant_code}"
-            expected_sig = self._generate_signature(message)
-            if signature != expected_sig:
-                return {'is_valid': False, 'error': 'eSewa HMAC-SHA256 signature verification failed.'}
+        # Fail closed: signature must be present
+        if not signature:
+            return {'is_valid': False, 'error': 'eSewa signature is missing.'}
+
+        message = f"total_amount={total_amount},transaction_uuid={txn_uuid},product_code={self.merchant_code}"
+        expected_sig = self._generate_signature(message)
+        if signature != expected_sig:
+            return {'is_valid': False, 'error': 'eSewa HMAC-SHA256 signature verification failed.'}
+
+        # Amount must match order total
+        try:
+            if Decimal(str(total_amount)) != payment.amount:
+                return {'is_valid': False, 'error': 'eSewa amount mismatch.'}
+        except Exception:
+            return {'is_valid': False, 'error': 'eSewa invalid amount.'}
 
         gateway_ref = callback_data.get('transaction_code') or callback_data.get('refId') or f"ESEWA-{txn_uuid}"
         return {
@@ -122,16 +131,41 @@ class KhaltiGateway(BasePaymentGateway):
         }
 
     def verify(self, payment, callback_data: dict) -> dict:
-        txn_status = callback_data.get('status', 'Completed')
-        if txn_status.lower() in ['failed', 'canceled', 'user_canceled', 'expired']:
-            return {'is_valid': False, 'error': f"Khalti transaction {txn_status}"}
+        pidx = callback_data.get('pidx') or callback_data.get('transaction_id')
+        if not pidx:
+            return {'is_valid': False, 'error': 'Khalti pidx missing.'}
 
-        pidx = callback_data.get('pidx') or callback_data.get('transaction_id') or f"KHALTI-{payment.transaction_reference}"
+        # Server-to-server lookup
+        try:
+            resp = requests.post(
+                f"{self.base_url}lookup/",
+                json={'pidx': pidx},
+                headers={'Authorization': f"Key {self.secret_key}"},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception:
+            return {'is_valid': False, 'error': 'Khalti verification failed.'}
+
+        status_val = (data.get('status') or '').lower()
+        if status_val not in ['completed', 'success']:
+            return {'is_valid': False, 'error': f"Khalti transaction {status_val}"}
+
+        total_amount_paisa = data.get('total_amount') or data.get('amount')
+        try:
+            verified_amount = Decimal(total_amount_paisa) / Decimal('100')
+        except Exception:
+            return {'is_valid': False, 'error': 'Khalti invalid amount.'}
+
+        if verified_amount != payment.amount:
+            return {'is_valid': False, 'error': 'Khalti amount mismatch.'}
+
         return {
             'is_valid': True,
             'gateway_reference': str(pidx),
             'amount_verified': payment.amount,
-            'raw_response': callback_data
+            'raw_response': data
         }
 
 

@@ -70,7 +70,9 @@ class SellerApplicationApplyView(APIView):
             'data': {
                 'application_number': application.application_number,
                 'business_name': application.business_name,
+                'username': application.username,
                 'email': application.email,
+                'activated_mode': 'INSTANT_AFTER_APPROVAL' if (application.username and application.password_hash) else 'EMAIL_INVITATION',
                 'status': application.status,
                 'created_at': application.created_at,
             }
@@ -92,7 +94,11 @@ class SellerApplicationTrackView(APIView):
 
         info = track_seller_application(
             application_number=serializer.validated_data['application_number'],
-            email=serializer.validated_data['email']
+            identifier=(
+                serializer.validated_data.get('identifier')
+                or serializer.validated_data.get('username')
+                or serializer.validated_data.get('email', '')
+            ),
         )
         return Response({
             'success': True,
@@ -131,6 +137,7 @@ class AdminSellerApplicationListView(APIView):
                 Q(application_number__icontains=search) |
                 Q(business_name__icontains=search) |
                 Q(full_name__icontains=search) |
+                Q(username__icontains=search) |
                 Q(email__icontains=search) |
                 Q(phone__icontains=search) |
                 Q(pan_vat_number__icontains=search)

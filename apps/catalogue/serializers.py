@@ -410,9 +410,25 @@ class ProductListSerializer(serializers.ModelSerializer):
         }
         # Ensure vendor object
         vendor_name = instance.vendor.business_name if instance.vendor else 'Local Mart'
+        vendor_phone = ''
+        store = getattr(instance, 'store', None)
+        if store and getattr(store, 'contact_phone', None) and ''.join(c for c in store.contact_phone if c.isdigit()) not in {'9800000000', '0000000000', '015544332', '15544332'}:
+            vendor_phone = store.contact_phone.strip()
+        elif instance.vendor and getattr(instance.vendor, 'user', None) and getattr(instance.vendor.user, 'phone_number', None):
+            u_phone = instance.vendor.user.phone_number.strip()
+            if ''.join(c for c in u_phone if c.isdigit()) not in {'9800000000', '0000000000', '015544332', '15544332'}:
+                vendor_phone = u_phone
+        elif instance.vendor:
+            try:
+                app = instance.vendor.seller_applications.order_by('-created_at').first()
+                if app:
+                    vendor_phone = (app.business_contact_phone or app.phone or '').strip()
+            except Exception:
+                pass
         ret['vendor'] = {
             'id': str(instance.vendor.slug if instance.vendor else 'v-local'),
             'name': vendor_name,
+            'phone': vendor_phone,
             'rating': 4.8,
             'delivery_time_mins': '10-15 mins'
         }
@@ -614,9 +630,25 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         }
         # Ensure vendor object
         vendor_name = instance.vendor.business_name if instance.vendor else 'Local Mart'
+        vendor_phone = ''
+        store = getattr(instance, 'store', None)
+        if store and getattr(store, 'contact_phone', None) and ''.join(c for c in store.contact_phone if c.isdigit()) not in {'9800000000', '0000000000', '015544332', '15544332'}:
+            vendor_phone = store.contact_phone.strip()
+        elif instance.vendor and getattr(instance.vendor, 'user', None) and getattr(instance.vendor.user, 'phone_number', None):
+            u_phone = instance.vendor.user.phone_number.strip()
+            if ''.join(c for c in u_phone if c.isdigit()) not in {'9800000000', '0000000000', '015544332', '15544332'}:
+                vendor_phone = u_phone
+        elif instance.vendor:
+            try:
+                app = instance.vendor.seller_applications.order_by('-created_at').first()
+                if app:
+                    vendor_phone = (app.business_contact_phone or app.phone or '').strip()
+            except Exception:
+                pass
         ret['vendor'] = {
             'id': str(instance.vendor.slug if instance.vendor else 'v-local'),
             'name': vendor_name,
+            'phone': vendor_phone,
             'rating': 4.8,
             'delivery_time_mins': '10-15 mins'
         }

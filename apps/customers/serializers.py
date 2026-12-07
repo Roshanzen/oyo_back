@@ -54,7 +54,14 @@ class AddressSerializer(serializers.ModelSerializer):
         if not data.get('recipient_phone'):
             req = self.context.get('request')
             user = req.user if req and req.user and req.user.is_authenticated else None
-            data['recipient_phone'] = getattr(user, 'phone_number', '') or '+977 9800000000'
+            data['recipient_phone'] = getattr(user, 'phone_number', '') or ''
+        from apps.common.phone_utils import normalize_nepal_delivery_phone
+        norm_phone = normalize_nepal_delivery_phone(data.get('recipient_phone', ''))
+        if not norm_phone:
+            raise serializers.ValidationError({
+                'recipient_phone': 'Please enter a valid 10-digit Nepal mobile number (e.g. 98XXXXXXXX or 97XXXXXXXX).'
+            })
+        data['recipient_phone'] = norm_phone
         if not data.get('district'):
             data['district'] = 'Kathmandu'
         if not data.get('municipality'):

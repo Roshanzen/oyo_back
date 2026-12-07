@@ -374,23 +374,138 @@ class LogoutView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
 
+_FIREBASE_AUTH_APP_NAME = 'oyopasal-firebase-auth'
+
+
+def _decode_unverified_jwt_metadata(id_token: str) -> dict:
+    """Extract only safe non-secret diagnostic claims (no signature, full token, or PII)."""
+    import base64
+    import json
+
+    meta = {'token_length': len(id_token)}
+    try:
+        parts = id_token.split('.')
+        meta['segments'] = len(parts)
+        if len(parts) < 2:
+            return meta
+
+        def _b64_json(segment: str) -> dict:
+            padded = segment + '=' * (-len(segment) % 4)
+            return json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+
+        header = _b64_json(parts[0])
+        payload = _b64_json(parts[1])
+        meta['alg'] = header.get('alg')
+        meta['has_kid'] = bool(header.get('kid'))
+        meta['aud'] = payload.get('aud')
+        meta['iss'] = payload.get('iss')
+        meta['exp'] = payload.get('exp')
+        meta['iat'] = payload.get('iat')
+    except Exception:
+        meta['unparseable'] = True
+    return meta
+
+
 def _get_or_init_firebase_app():
+    import logging
+    import os
     import firebase_admin
     from firebase_admin import credentials
-    import os
-    if firebase_admin._apps:
-        return firebase_admin.get_app()
-    
-    cred_path = getattr(settings, 'FIREBASE_CREDENTIALS_PATH', None) or os.getenv('GOOGLE_APPLICATION_CREDENTIALS')
-    if cred_path and os.path.exists(cred_path):
-        cred = credentials.Certificate(cred_path)
-        return firebase_admin.initialize_app(cred)
-    
+
+    logger = logging.getLogger(__name__)
+    expected_project_id = (
+        getattr(settings, 'FIREBASE_PROJECT_ID', '') or os.getenv('GOOGLE_CLOUD_PROJECT') or ''
+    ).strip()
+
+    if _FIREBASE_AUTH_APP_NAME in firebase_admin._apps:
+        existing_app = firebase_admin.get_app(_FIREBASE_AUTH_APP_NAME)
+        if not expected_project_id or getattr(existing_app, 'project_id', None) == expected_project_id:
+            return existing_app
+        logger.warning(
+            "Reinitializing Firebase Auth app due to project mismatch (current=%s, expected=%s).",
+            getattr(existing_app, 'project_id', None),
+            expected_project_id,
+        )
+        firebase_admin.delete_app(existing_app)
+
+    cred_path = (
+        getattr(settings, 'FIREBASE_CREDENTIALS_PATH', '') or os.getenv('GOOGLE_APPLICATION_CREDENTIALS') or ''
+    ).strip()
+
+    if cred_path:
+        if not os.path.exists(cred_path):
+            logger.error(
+                "Configured Firebase credentials file does not exist (expected_project=%s).",
+                expected_project_id or 'unset',
+            )
+            return None
+        try:
+            cred = credentials.Certificate(cred_path)
+            if expected_project_id and cred.project_id and cred.project_id != expected_project_id:
+                logger.error(
+                    "Firebase service-account project mismatch (credential_project=%s, expected_project=%s).",
+                    cred.project_id,
+                    expected_project_id,
+                )
+                return None
+            options = {'projectId': expected_project_id} if expected_project_id else None
+            return firebase_admin.initialize_app(cred, options=options, name=_FIREBASE_AUTH_APP_NAME)
+        except Exception as e:
+            logger.error("Failed to initialize Firebase Admin certificate credential: %s", type(e).__name__)
+            return None
+
+    # No explicit service-account JSON path configured:
+    # Try Application Default Credentials if available; otherwise verify RS256 ID tokens
+    # against Google's official public certificates scoped to FIREBASE_PROJECT_ID.
+    emulator_host = (os.getenv('FIREBASE_AUTH_EMULATOR_HOST') or '').strip()
+    if emulator_host and expected_project_id:
+        logger.info("Initializing Firebase Auth app in emulator mode for project=%s.", expected_project_id)
+        return firebase_admin.initialize_app(
+            options={'projectId': expected_project_id},
+            name=_FIREBASE_AUTH_APP_NAME,
+        )
+
     try:
-        return firebase_admin.initialize_app()
+        import google.auth
+        from google.auth.credentials import AnonymousCredentials
+        from google.auth.exceptions import DefaultCredentialsError
+
+        try:
+            adc_cred, adc_project = google.auth.default()
+            target_project = expected_project_id or adc_project
+            if target_project:
+                if expected_project_id and adc_project and adc_project != expected_project_id:
+                    logger.warning(
+                        "ADC project (%s) differs from configured FIREBASE_PROJECT_ID (%s); pinning %s.",
+                        adc_project,
+                        expected_project_id,
+                        expected_project_id,
+                    )
+                return firebase_admin.initialize_app(
+                    adc_cred,
+                    options={'projectId': target_project},
+                    name=_FIREBASE_AUTH_APP_NAME,
+                )
+        except DefaultCredentialsError:
+            pass
+
+        if expected_project_id:
+            logger.info(
+                "Initializing Firebase Auth public-cert token verifier for project=%s (no service account JSON set).",
+                expected_project_id,
+            )
+            return firebase_admin.initialize_app(
+                AnonymousCredentials(),
+                options={'projectId': expected_project_id},
+                name=_FIREBASE_AUTH_APP_NAME,
+            )
+
+        logger.warning(
+            "Firebase authentication unconfigured: neither FIREBASE_PROJECT_ID nor GOOGLE_APPLICATION_CREDENTIALS is set."
+        )
+        return None
     except Exception as e:
-        import logging
-        logging.getLogger(__name__).warning("Firebase Admin default init failed: %s", e)
+        logger.warning("Firebase Admin init failed (%s): %s", type(e).__name__, e)
         return None
 
 
@@ -402,6 +517,10 @@ class FirebaseLoginView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        import logging
+        import time
+
+        logger = logging.getLogger(__name__)
         id_token = request.data.get('id_token')
         if not id_token or not isinstance(id_token, str):
             return Response({
@@ -413,9 +532,10 @@ class FirebaseLoginView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         # Cryptographically verify the ID token via Firebase Admin SDK
+        app = None
         try:
-            import firebase_admin
             from firebase_admin import auth as fb_auth
+            from google.auth.exceptions import DefaultCredentialsError
 
             app = _get_or_init_firebase_app()
             if not app:
@@ -427,15 +547,114 @@ class FirebaseLoginView(APIView):
                     }
                 }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-            decoded_token = fb_auth.verify_id_token(id_token, app=app)
+            skew = min(60, max(0, int(getattr(settings, 'FIREBASE_CLOCK_SKEW_SECONDS', 0) or 0)))
+            if skew > 0:
+                decoded_token = fb_auth.verify_id_token(id_token, app=app, clock_skew_seconds=skew)
+            else:
+                decoded_token = fb_auth.verify_id_token(id_token, app=app)
         except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning("Firebase token verification failed: %s", e)
+            from firebase_admin import auth as fb_auth
+            from google.auth.exceptions import DefaultCredentialsError
+
+            meta = _decode_unverified_jwt_metadata(id_token)
+            err_name = type(e).__name__
+            err_msg = str(e)
+            err_lower = err_msg.lower()
+            expected_project = getattr(app, 'project_id', None) or getattr(settings, 'FIREBASE_PROJECT_ID', None)
+
+            if isinstance(e, fb_auth.CertificateFetchError):
+                logger.warning(
+                    "Firebase verification failure [CERT_FETCH_ERROR] project=%s detail=%s",
+                    expected_project,
+                    err_name,
+                )
+                return Response({
+                    'success': False,
+                    'error': {
+                        'code': 'FIREBASE_UNAVAILABLE',
+                        'message': 'Unable to fetch Google verification certificates. Please try again.'
+                    }
+                }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+            if isinstance(e, DefaultCredentialsError) or (
+                isinstance(e, ValueError) and 'project id' in err_lower
+            ):
+                logger.error(
+                    "Firebase verification failure [SERVER_CONFIG_ERROR] (%s) expected_project=%s token_aud=%s",
+                    err_name,
+                    expected_project,
+                    meta.get('aud'),
+                )
+                return Response({
+                    'success': False,
+                    'error': {
+                        'code': 'FIREBASE_UNAVAILABLE',
+                        'message': 'Firebase authentication service is not properly configured on the server.'
+                    }
+                }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+            if isinstance(e, fb_auth.ExpiredIdTokenError) or 'token expired' in err_lower:
+                exp = meta.get('exp')
+                skew_delta = round(time.time() - exp, 1) if isinstance(exp, (int, float)) else None
+                logger.warning(
+                    "Firebase verification failure [EXPIRED_TOKEN] project=%s expired_by_s=%s",
+                    expected_project,
+                    skew_delta,
+                )
+                return Response({
+                    'success': False,
+                    'error': {
+                        'code': 'FIREBASE_TOKEN_EXPIRED',
+                        'message': 'Firebase ID token has expired. Please sign in with Google again.'
+                    }
+                }, status=status.HTTP_401_UNAUTHORIZED)
+
+            if (
+                'incorrect "aud"' in err_lower
+                or 'incorrect "iss"' in err_lower
+                or 'wrong project' in err_lower
+            ):
+                logger.warning(
+                    "Firebase verification failure [PROJECT_MISMATCH] expected_project=%s token_aud=%s token_iss=%s",
+                    expected_project,
+                    meta.get('aud'),
+                    meta.get('iss'),
+                )
+                return Response({
+                    'success': False,
+                    'error': {
+                        'code': 'FIREBASE_PROJECT_MISMATCH',
+                        'message': f"Firebase token project mismatch (expected '{expected_project}')."
+                    }
+                }, status=status.HTTP_401_UNAUTHORIZED)
+
+            if isinstance(e, (fb_auth.RevokedIdTokenError, fb_auth.UserDisabledError)):
+                logger.warning(
+                    "Firebase verification failure [REVOKED_OR_DISABLED] (%s) project=%s",
+                    err_name,
+                    expected_project,
+                )
+                return Response({
+                    'success': False,
+                    'error': {
+                        'code': 'INVALID_FIREBASE_TOKEN',
+                        'message': 'Firebase user session has been revoked or disabled.'
+                    }
+                }, status=status.HTTP_401_UNAUTHORIZED)
+
+            logger.warning(
+                "Firebase verification failure [INVALID_SIGNATURE_OR_TOKEN] (%s) project=%s alg=%s has_kid=%s token_aud=%s",
+                err_name,
+                expected_project,
+                meta.get('alg'),
+                meta.get('has_kid'),
+                meta.get('aud'),
+            )
             return Response({
                 'success': False,
                 'error': {
                     'code': 'INVALID_FIREBASE_TOKEN',
-                    'message': 'Invalid, expired, or forged Firebase ID token.'
+                    'message': 'Invalid Firebase ID token signature or format.'
                 }
             }, status=status.HTTP_401_UNAUTHORIZED)
 
@@ -455,6 +674,7 @@ class FirebaseLoginView(APIView):
             user = User.objects.filter(phone_number=verified_phone).first()
 
         if not user:
+            from apps.customers.models import CustomerProfile
             user = User.objects.create_user(
                 email=verified_email,
                 phone_number=verified_phone or None,
@@ -462,6 +682,7 @@ class FirebaseLoginView(APIView):
                 role=UserRole.CUSTOMER,
                 is_verified=True
             )
+            CustomerProfile.objects.get_or_create(user=user)
         elif not user.is_active:
             return Response({
                 'success': False,
@@ -495,6 +716,10 @@ class FirebaseLoginView(APIView):
             'token': str(refresh.access_token),
             'access': str(refresh.access_token),
             'refresh': str(refresh),
+            'tokens': {
+                'access': str(refresh.access_token),
+                'refresh': str(refresh),
+            },
             'user': user_data,
             'data': user_data
         }, status=status.HTTP_200_OK)
@@ -520,6 +745,57 @@ class VendorLoginView(APIView):
         try:
             serializer.is_valid(raise_exception=True)
         except AuthenticationFailed as e:
+            raw_id = str(
+                request.data.get('phone_or_email')
+                or request.data.get('identifier')
+                or request.data.get('email')
+                or request.data.get('username')
+                or request.data.get('phone')
+                or ''
+            ).strip()
+            raw_pw = request.data.get('password') or ''
+            if raw_id and raw_pw:
+                from apps.vendors.models import SellerApplication, SellerApplicationStatus
+                from django.contrib.auth.hashers import check_password
+                from django.db.models import Q
+                pending_app = SellerApplication.objects.filter(
+                    Q(username__iexact=raw_id) | Q(email__iexact=raw_id)
+                ).order_by('-created_at').first()
+                if pending_app and pending_app.password_hash and check_password(raw_pw, pending_app.password_hash):
+                    if pending_app.status in [SellerApplicationStatus.PENDING, SellerApplicationStatus.UNDER_REVIEW]:
+                        msg = (
+                            f"Your seller application ({pending_app.application_number}) for '{pending_app.business_name}' "
+                            f"is pending Admin approval. Once approved, log in immediately using your username and password."
+                        )
+                        track_id = pending_app.username or pending_app.email
+                        return Response({
+                            'success': False,
+                            'detail': msg,
+                            'error': {
+                                'code': 'APPLICATION_PENDING_REVIEW',
+                                'message': msg,
+                                'application_number': pending_app.application_number,
+                                'business_name': pending_app.business_name,
+                                'username': pending_app.username,
+                                'action': 'TRACK_APPLICATION',
+                                'track_url': f"/seller/track?app={pending_app.application_number}&id={track_id}",
+                            }
+                        }, status=status.HTTP_403_FORBIDDEN)
+                    elif pending_app.status == SellerApplicationStatus.REJECTED:
+                        msg = (
+                            f"Your seller application ({pending_app.application_number}) was not approved. "
+                            f"Reason: {pending_app.rejection_reason or 'Details provided did not meet verification criteria.'}"
+                        )
+                        return Response({
+                            'success': False,
+                            'detail': msg,
+                            'error': {
+                                'code': 'APPLICATION_REJECTED',
+                                'message': msg,
+                                'application_number': pending_app.application_number,
+                                'action': 'CONTACT_SUPPORT',
+                            }
+                        }, status=status.HTTP_403_FORBIDDEN)
             detail_msg = e.detail if hasattr(e, 'detail') else 'Invalid credentials provided.'
             if isinstance(detail_msg, dict) and 'detail' in detail_msg:
                 detail_msg = detail_msg['detail']
@@ -537,9 +813,10 @@ class VendorLoginView(APIView):
             from django.db.models import Q
 
             # Check if user has an application or active invitation
-            seller_app = SellerApplication.objects.filter(
-                Q(email__iexact=user.email) | Q(applicant_user=user)
-            ).order_by('-created_at').first()
+            app_filter = Q(applicant_user=user) | Q(email__iexact=user.email)
+            if getattr(user, 'username', None):
+                app_filter = app_filter | Q(username__iexact=user.username)
+            seller_app = SellerApplication.objects.filter(app_filter).order_by('-created_at').first()
 
             active_invitation = VendorInvitation.objects.filter(
                 email__iexact=user.email,
@@ -567,7 +844,13 @@ class VendorLoginView(APIView):
 
             # Case 2: User has a pending or under-review seller application
             if seller_app and seller_app.status in [SellerApplicationStatus.PENDING, SellerApplicationStatus.UNDER_REVIEW]:
-                msg = f"Your seller application ({seller_app.application_number}) for '{seller_app.business_name}' is currently pending administrative review. You will receive an invitation once approved."
+                uses_username_login = bool(seller_app.username and seller_app.password_hash)
+                track_id = seller_app.username or ('' if str(user.email).endswith('@seller.oyopasal.local') else user.email)
+                msg = (
+                    f"Your seller application ({seller_app.application_number}) for '{seller_app.business_name}' is pending Admin approval. Once approved, sign in here immediately using your username and password."
+                    if uses_username_login
+                    else f"Your seller application ({seller_app.application_number}) for '{seller_app.business_name}' is currently pending administrative review. You will receive an invitation once approved."
+                )
                 return Response({
                     'success': False,
                     'detail': msg,
@@ -576,9 +859,10 @@ class VendorLoginView(APIView):
                         'message': msg,
                         'application_number': seller_app.application_number,
                         'business_name': seller_app.business_name,
-                        'email': user.email,
+                        'username': seller_app.username,
+                        'email': '' if str(user.email).endswith('@seller.oyopasal.local') else user.email,
                         'action': 'TRACK_APPLICATION',
-                        'track_url': f"/seller/track?app={seller_app.application_number}&email={user.email}",
+                        'track_url': f"/seller/track?app={seller_app.application_number}&id={track_id}",
                     }
                 }, status=status.HTTP_403_FORBIDDEN)
 
@@ -638,7 +922,12 @@ class VendorLoginView(APIView):
                 is_approved = (vp.status in [VendorStatus.APPROVED, 'APPROVED']) or has_verified_store
                 if not is_approved:
                     if vp.status in [VendorStatus.PENDING, 'PENDING', 'UNDER_REVIEW']:
-                        msg = f"Your seller application for '{vp.business_name}' is currently pending administrative review. You will receive an invitation once approved."
+                        uses_username_login = bool(seller_app and seller_app.username and seller_app.password_hash)
+                        msg = (
+                            f"Your seller application for '{vp.business_name}' is currently pending Admin approval. Once approved, log in immediately with your username and password."
+                            if uses_username_login
+                            else f"Your seller application for '{vp.business_name}' is currently pending administrative review. You will receive an invitation once approved."
+                        )
                         err_code = "APPLICATION_PENDING_REVIEW"
                     elif vp.status in [VendorStatus.REJECTED, 'REJECTED']:
                         msg = "Your seller application has been rejected. Please contact OyoPasal Merchant Support."

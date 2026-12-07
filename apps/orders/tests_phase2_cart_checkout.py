@@ -317,11 +317,11 @@ class Phase2CartAndCheckoutTests(APITestCase):
         order_id = resp.data.get('id') or resp.data.get('data', {}).get('id')
         order = Order.objects.get(id=order_id)
 
-        # Expected subtotal = 3 * 250.00 = 750.00 (>= 499 => delivery_total = 0.00, 13% VAT = 97.50)
+        # Expected subtotal = 3 * 250.00 = 750.00 (Free delivery, 0% tax policy)
         self.assertEqual(order.subtotal, Decimal('750.00'))
         self.assertEqual(order.delivery_total, Decimal('0.00'))
-        self.assertEqual(order.tax_total, Decimal('97.50'))
-        self.assertEqual(order.grand_total, Decimal('847.50'))
+        self.assertEqual(order.tax_total, Decimal('0.00'))
+        self.assertEqual(order.grand_total, Decimal('750.00'))
 
     # 7. Multi-Vendor Delivery Fee Consistency
     def test_multi_vendor_delivery_fee_consistency(self):
@@ -339,7 +339,7 @@ class Phase2CartAndCheckoutTests(APITestCase):
             'quantity': 1
         })
 
-        # Subtotal = 300.00 (< 499 => delivery fee Rs. 35.00)
+        # Subtotal = 300.00 (< 499, still FREE delivery under universal zero-fee policy)
         checkout_payload = {
             'address_id': str(self.address_a.id),
             'payment_method': 'COD'
@@ -353,7 +353,9 @@ class Phase2CartAndCheckoutTests(APITestCase):
 
         self.assertEqual(suborders.count(), 2)
         self.assertEqual(order.subtotal, Decimal('300.00'))
-        self.assertEqual(order.delivery_total, Decimal('35.00'))
+        self.assertEqual(order.delivery_total, Decimal('0.00'))
+        self.assertEqual(order.tax_total, Decimal('0.00'))
+        self.assertEqual(order.grand_total, Decimal('300.00'))
 
         # Suborder delivery fees must sum exactly to parent order delivery total
         sub_delivery_sum = sum(s.delivery_fee for s in suborders)

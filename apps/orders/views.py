@@ -63,7 +63,7 @@ class CustomerCheckoutView(APIView):
                 'id': str(addr.id),
                 'title': addr.title or 'Delivery Address',
                 'recipient_name': addr.recipient_name or getattr(user, 'first_name', '') or 'Customer',
-                'recipient_phone': addr.recipient_phone or getattr(user, 'phone_number', '') or '+977 9800000000',
+                'recipient_phone': addr.recipient_phone or getattr(user, 'phone_number', '') or '',
                 'province': addr.province or '',
                 'district': addr.district or '',
                 'municipality': addr.municipality or '',
@@ -92,12 +92,34 @@ class CustomerCheckoutView(APIView):
             if not shipping_data.get('recipient_name'):
                 shipping_data['recipient_name'] = getattr(user, 'first_name', '') or getattr(user, 'full_name', '') or 'Customer'
             if not shipping_data.get('recipient_phone'):
-                shipping_data['recipient_phone'] = getattr(user, 'phone_number', '') or '+977 9800000000'
+                shipping_data['recipient_phone'] = getattr(user, 'phone_number', '') or ''
         else:
             return Response({
                 'success': False,
                 'error': {'code': 'INVALID_ADDRESS', 'message': 'Please provide a valid delivery address or select a saved location.'}
             }, status=status.HTTP_400_BAD_REQUEST)
+
+        from apps.common.phone_utils import normalize_nepal_delivery_phone
+        explicit_phone = (
+            serializer.validated_data.get('delivery_phone')
+            or serializer.validated_data.get('phone_number')
+            or serializer.validated_data.get('phone')
+            or shipping_data.get('recipient_phone')
+            or shipping_data.get('phone')
+            or shipping_data.get('phone_number')
+            or ''
+        )
+        normalized_phone = normalize_nepal_delivery_phone(explicit_phone)
+        if not normalized_phone:
+            return Response({
+                'success': False,
+                'message': 'Please enter a valid mobile number for delivery',
+                'error': {
+                    'code': 'INVALID_DELIVERY_PHONE',
+                    'message': 'Please enter a valid mobile number for delivery'
+                }
+            }, status=status.HTTP_400_BAD_REQUEST)
+        shipping_data['recipient_phone'] = normalized_phone
 
         # Idempotency check: prevent duplicate checkout submissions on retries / double-clicks
         idempotency_key = request.headers.get('Idempotency-Key') or request.data.get('idempotency_key')
@@ -124,16 +146,17 @@ class CustomerCheckoutView(APIView):
                 customer_notes=serializer.validated_data.get('customer_notes', ''),
                 delivery_option=serializer.validated_data.get('delivery_option', 'EXPRESS_12_MINS'),
                 coupon_code=serializer.validated_data.get('coupon_code'),
+                delivery_phone=normalized_phone,
             )
             if idempotency_key:
                 from django.core.cache import cache
                 cache.set(f"checkout_idemp_{user.id}_{idempotency_key}", str(order.id), timeout=86400)
 
-            # Trigger automated vendor email notification for confirmed COD orders
+            # Trigger automated vendor email notification asynchronously after DB commit
             if order.status == OrderStatus.CONFIRMED or order.payment_method in ['COD', 'CASH_ON_DELIVERY', 'CASH']:
                 try:
-                    from apps.notifications.vendor_notifications import VendorOrderNotificationService
-                    VendorOrderNotificationService.notify_vendors_for_order(order)
+                    from apps.notifications.email import schedule_vendor_order_notification
+                    schedule_vendor_order_notification(order)
                 except Exception as notif_err:
                     import logging
                     logging.getLogger('apps.notifications.vendor').warning("Vendor notification dispatch error: %s", notif_err)

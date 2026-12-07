@@ -53,7 +53,7 @@ class PaymentVerifyView(APIView):
     Verify payment callback from eSewa, Khalti, or manual verification.
     Applies idempotency protection and updates financial ledger.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     @extend_schema(
         summary="Verify Payment Callback",
@@ -66,6 +66,20 @@ class PaymentVerifyView(APIView):
 
         ref = serializer.validated_data['transaction_reference']
         data = serializer.validated_data.get('callback_data', {})
+
+        try:
+            payment = Payment.objects.get(transaction_reference=ref)
+        except Payment.DoesNotExist:
+            return Response({
+                'success': False,
+                'error': {'code': 'NOT_FOUND', 'message': 'Payment transaction reference not found.'}
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        if payment.order.customer_id != request.user.id and not (request.user.is_staff or getattr(request.user, 'role', '') in ['SUPER_ADMIN', 'ADMIN']):
+            return Response({
+                'success': False,
+                'error': {'code': 'FORBIDDEN', 'message': 'You do not have permission to verify this payment.'}
+            }, status=status.HTTP_403_FORBIDDEN)
 
         try:
             payment = PaymentProcessingService.verify_order_payment(

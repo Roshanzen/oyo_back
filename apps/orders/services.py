@@ -25,6 +25,7 @@ class CheckoutService:
         customer_notes: str = '',
         delivery_option: str = 'EXPRESS_12_MINS',
         coupon_code: str = None,
+        delivery_phone: str = '',
     ) -> Order:
         """
         Executes atomic multi-vendor checkout:
@@ -110,11 +111,8 @@ class CheckoutService:
             item_total = Decimal(str(item.quantity)) * Decimal(str(item.variant.selling_price))
             order_subtotal += item_total
 
-        # Standard delivery fee matching cart logic: Free over 499, else 35
-        if order_subtotal >= Decimal('499.00') or order_subtotal == Decimal('0.00'):
-            order_delivery_total = Decimal('0.00')
-        else:
-            order_delivery_total = Decimal('35.00')
+        # Standard delivery fee: 100% Free Delivery across all orders
+        order_delivery_total = Decimal('0.00')
 
         # Reserve inventory for each item using deterministic row locking to prevent deadlocks and overselling
         sorted_cart_items = sorted(cart_items, key=lambda x: str(x.variant_id))
@@ -147,6 +145,23 @@ class CheckoutService:
             reservations.append((item, res))
 
         # Initial Parent Order
+        from apps.common.phone_utils import normalize_nepal_delivery_phone
+        resolved_delivery_phone = (
+            delivery_phone
+            or normalize_nepal_delivery_phone(
+                shipping_address_data.get('recipient_phone') or shipping_address_data.get('phone')
+            )
+            or normalize_nepal_delivery_phone(getattr(user, 'phone_number', ''))
+        )
+        if resolved_delivery_phone:
+            shipping_address_data['recipient_phone'] = resolved_delivery_phone
+            if user and not (getattr(user, 'phone_number', '') or '').strip():
+                from django.contrib.auth import get_user_model
+                User = get_user_model()
+                if not User.objects.filter(phone_number=resolved_delivery_phone).exclude(id=user.id).exists():
+                    user.phone_number = resolved_delivery_phone
+                    user.save(update_fields=['phone_number'])
+
         norm_payment = 'COD' if (payment_method or '').upper() in ['COD', 'CASH_ON_DELIVERY', 'CASH'] else payment_method
         initial_status = OrderStatus.CONFIRMED if norm_payment == 'COD' else OrderStatus.PENDING_PAYMENT
         parent_order = Order.objects.create(
@@ -159,6 +174,7 @@ class CheckoutService:
             grand_total=Decimal('0.00'),
             payment_method=norm_payment,
             payment_status='UNPAID',
+            delivery_phone=resolved_delivery_phone,
             shipping_address_snapshot=shipping_address_data,
             customer_notes=customer_notes
         )
@@ -217,9 +233,9 @@ class CheckoutService:
                 u_price = Decimal(str(item.variant.selling_price))
                 t_price = Decimal(str(item.quantity)) * u_price
 
-                prod_tax = getattr(item.variant.product, 'tax_rate', Decimal('0.00')) or Decimal('0.00')
-                item_tax = round(t_price * (prod_tax / Decimal('100.00')), 2)
-                order_tax_total += item_tax
+                prod_tax = Decimal('0.00')
+                item_tax = Decimal('0.00')
+                order_tax_total = Decimal('0.00')
 
                 p_title = item.variant.product.name if (item.variant and hasattr(item.variant, 'product')) else ''
                 OrderItem.objects.create(
@@ -267,11 +283,11 @@ class CheckoutService:
         # Update parent totals
         parent_order.subtotal = order_subtotal
         parent_order.discount_total = discount_total
-        parent_order.delivery_total = order_delivery_total
-        parent_order.tax_total = order_tax_total
+        parent_order.delivery_total = Decimal('0.00')
+        parent_order.tax_total = Decimal('0.00')
         parent_order.grand_total = max(
             Decimal('0.00'),
-            order_subtotal + order_delivery_total + order_tax_total - discount_total
+            order_subtotal - discount_total
         )
 
         # Enforce Cash On Delivery threshold limit

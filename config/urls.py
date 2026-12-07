@@ -22,7 +22,8 @@ from apps.common.views import (
 from apps.common.media_views import (
     MediaUploadView,
     MediaAssetListView,
-    MediaAssetDetailView
+    MediaAssetDetailView,
+    serve_upload_asset,
 )
 from apps.promotions.views import (
     PublicAdvertisementListView,
@@ -52,6 +53,23 @@ from apps.vendors.views import (
     AdminSellerApprovalView,
 )
 from apps.orders.views import AdminOrderListView
+from apps.common.admin_views import (
+    AdminAuditLogsConsoleView,
+    AdminPaymentsConsoleView,
+    AdminPlatformSettingsView,
+    AdminProductModerationConsoleView,
+    AdminProductsConsoleView,
+    AdminRefundDetailConsoleView,
+    AdminRefundsConsoleView,
+    AdminSettlementGenerateConsoleView,
+    AdminSettlementPayConsoleView,
+    AdminSettlementsConsoleView,
+    AdminTicketDetailConsoleView,
+    AdminTicketsConsoleView,
+    AdminUserDetailConsoleView,
+    AdminUsersConsoleView,
+    AdminZonesConsoleView,
+)
 
 urlpatterns = [
     # Homepage API Welcome Directory
@@ -76,8 +94,9 @@ urlpatterns = [
     path('api/v1/media/imagekit-auth/', ImageKitAuthView.as_view(), name='imagekit_auth'),
     path('api/v1/media/resolve-image/', ResolveImageUrlView.as_view(), name='resolve_image_url'),
 
-    # Direct static file serving for /uploads/ and assets
-    re_path(r'^uploads/(?P<path>.*)$', serve, {'document_root': settings.BASE_DIR.parent / 'public' / 'uploads'}),
+    # Direct static file serving for /uploads/, /media/uploads/, and assets
+    re_path(r'^uploads/(?P<path>.*)$', serve_upload_asset, name='serve_uploads'),
+    re_path(r'^media/uploads/(?P<path>.*)$', serve_upload_asset, name='serve_media_uploads'),
     re_path(r'^(?P<path>(src/assets/images|assets/images)/.*)$', serve, {'document_root': settings.BASE_DIR.parent / 'public'}),
 
     # Checkout & Cart Validation
@@ -122,7 +141,7 @@ urlpatterns = [
     path('api/v1/subscriptions/', include('apps.subscriptions.urls', namespace='subscriptions')),
     path('api/v1/messaging/', include('apps.messaging.urls', namespace='messaging')),
     path('api/v1/chat/', include('apps.ai.chat_urls', namespace='chat')),
-    path('api/v1/ai/', include('apps.ai.urls', namespace='ai')),
+    path('api/v1/assistant/', include('apps.assistant.urls', namespace='assistant')),
     path('api/v1/audit/', include('apps.audit.urls', namespace='audit')),
     path('api/v1/promotions/', include('apps.promotions.urls', namespace='promotions')),
     path('api/categories/', PublicCategoryListView.as_view(), name='public_categories_root'),
@@ -148,6 +167,23 @@ urlpatterns = [
     path('api/v1/admin/coupons/<uuid:pk>/', AdminCouponDetailView.as_view(), name='admin_coupon_detail_v1'),
     path('api/v1/admin/advertisements/', AdminAdvertisementListCreateView.as_view(), name='admin_advertisements_v1'),
     path('api/v1/admin/advertisements/<uuid:pk>/', AdminAdvertisementDetailView.as_view(), name='admin_advertisement_detail_v1'),
+    path('api/v1/admin/categories/', PublicCategoryListView.as_view(), name='admin_categories_v1'),
+    path('api/v1/admin/categories/<str:slug>/', PublicCategoryDetailView.as_view(), name='admin_category_detail_v1'),
+    path('api/v1/admin/products/', AdminProductsConsoleView.as_view(), name='admin_products_v1'),
+    path('api/v1/admin/products/<str:pk>/moderation/', AdminProductModerationConsoleView.as_view(), name='admin_product_moderation_v1'),
+    path('api/v1/admin/payments/', AdminPaymentsConsoleView.as_view(), name='admin_payments_v1'),
+    path('api/v1/admin/refunds/', AdminRefundsConsoleView.as_view(), name='admin_refunds_v1'),
+    path('api/v1/admin/refunds/<str:pk>/', AdminRefundDetailConsoleView.as_view(), name='admin_refund_detail_v1'),
+    path('api/v1/admin/zones/', AdminZonesConsoleView.as_view(), name='admin_zones_v1'),
+    path('api/v1/admin/users/', AdminUsersConsoleView.as_view(), name='admin_users_v1'),
+    path('api/v1/admin/users/<str:pk>/', AdminUserDetailConsoleView.as_view(), name='admin_user_detail_v1'),
+    path('api/v1/admin/settlements/', AdminSettlementsConsoleView.as_view(), name='admin_settlements_v1'),
+    path('api/v1/admin/settlements/generate/', AdminSettlementGenerateConsoleView.as_view(), name='admin_settlements_generate_v1'),
+    path('api/v1/admin/settlements/<str:pk>/pay/', AdminSettlementPayConsoleView.as_view(), name='admin_settlements_pay_v1'),
+    path('api/v1/admin/settings/', AdminPlatformSettingsView.as_view(), name='admin_settings_v1'),
+    path('api/v1/admin/tickets/', AdminTicketsConsoleView.as_view(), name='admin_tickets_v1'),
+    path('api/v1/admin/tickets/<str:pk>/', AdminTicketDetailConsoleView.as_view(), name='admin_ticket_detail_v1'),
+    path('api/v1/admin/audit-logs/', AdminAuditLogsConsoleView.as_view(), name='admin_audit_logs_v1'),
     path('api/v1/reviews/', include('apps.reviews.urls', namespace='reviews')),
     path('api/v1/notifications/', include('apps.notifications.urls', namespace='notifications')),
     path('api/v1/support/', include('apps.support.urls', namespace='support')),

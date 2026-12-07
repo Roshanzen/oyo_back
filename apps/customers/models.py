@@ -47,7 +47,7 @@ class Address(BaseModel):
     )
     title = models.CharField(max_length=50, default='Home', blank=True)
     recipient_name = models.CharField(max_length=150, default='Customer', blank=True)
-    recipient_phone = models.CharField(max_length=20, default='+977 9800000000', blank=True)
+    recipient_phone = models.CharField(max_length=20, default='', blank=True)
     province = models.CharField(max_length=50, choices=NepalProvince.choices, default=NepalProvince.BAGMATI, blank=True)
     district = models.CharField(max_length=100, default='Kathmandu', blank=True)
     municipality = models.CharField(max_length=150, default='Kathmandu Metropolitan', blank=True, help_text='Municipality, Metropolitan City, or Rural Municipality')

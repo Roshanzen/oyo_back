@@ -57,6 +57,7 @@ class Order(BaseModel):
     payment_status = models.CharField(max_length=30, default='UNPAID', db_index=True)
     
     # Snapshot of shipping and billing destination
+    delivery_phone = models.CharField('Delivery Phone Number', max_length=20, blank=True, default='', db_index=True)
     shipping_address_snapshot = models.JSONField(
         default=dict,
         help_text='Immutable snapshot of destination address at time of purchase'

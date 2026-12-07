@@ -25,6 +25,11 @@ class Store(BaseModel, SoftDeletableModel):
     
     # Contact Details
     contact_email = models.EmailField(blank=True)
+    notification_email = models.EmailField(
+        null=True,
+        blank=True,
+        help_text="Optional email address for receiving new customer order alerts"
+    )
     contact_phone = models.CharField(max_length=20, blank=True)
     address = models.CharField(max_length=255, blank=True)
     area_ward = models.CharField(max_length=255, blank=True, help_text="Store location area / ward")

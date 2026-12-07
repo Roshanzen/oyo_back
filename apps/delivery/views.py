@@ -291,7 +291,7 @@ class OrderDeliveryTrackingView(APIView):
     Unified single source of truth for Customer Storefront, Vendor Portal, and Admin Fleet.
     Uses real DeliveryAssignment + DeliveryAgent + RiderLocation records whenever present.
     """
-    permission_classes = [AllowAny]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request, order_id):
         lookup_val = str(order_id).strip()
@@ -311,23 +311,22 @@ class OrderDeliveryTrackingView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        if request.user and request.user.is_authenticated:
-            is_staff = request.user.is_staff or getattr(request.user, 'role', '') in ['SUPER_ADMIN', 'ADMIN', 'OPERATIONS_ADMIN']
-            is_customer_owner = (order.customer_id == request.user.id)
-            is_vendor_owner = False
-            vendor_profile = getattr(request.user, 'vendor_profile', None)
-            if vendor_profile:
-                is_vendor_owner = order.suborders.filter(vendor=vendor_profile).exists()
-            is_assigned_rider = False
-            agent_profile = getattr(request.user, 'delivery_agent', None)
-            if agent_profile:
-                is_assigned_rider = DeliveryAssignment.objects.filter(parent_order=order, agent=agent_profile).exists()
+        is_staff = request.user.is_staff or getattr(request.user, 'role', '') in ['SUPER_ADMIN', 'ADMIN', 'OPERATIONS_ADMIN']
+        is_customer_owner = (order.customer_id == request.user.id)
+        is_vendor_owner = False
+        vendor_profile = getattr(request.user, 'vendor_profile', None)
+        if vendor_profile:
+            is_vendor_owner = order.suborders.filter(vendor=vendor_profile).exists()
+        is_assigned_rider = False
+        agent_profile = getattr(request.user, 'delivery_agent', None)
+        if agent_profile:
+            is_assigned_rider = DeliveryAssignment.objects.filter(parent_order=order, agent=agent_profile).exists()
 
-            if not (is_staff or is_customer_owner or is_vendor_owner or is_assigned_rider):
-                return Response(
-                    {'error': {'code': 'FORBIDDEN', 'message': 'You do not have permission to view tracking for this order.'}},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+        if not (is_staff or is_customer_owner or is_vendor_owner or is_assigned_rider):
+            return Response(
+                {'error': {'code': 'FORBIDDEN', 'message': 'You do not have permission to view tracking for this order.'}},
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         snap = order.shipping_address_snapshot or {}
         dropoff_lat = float(snap.get('latitude') or snap.get('lat') or 27.6986)

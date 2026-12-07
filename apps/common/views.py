@@ -237,26 +237,9 @@ class PublicSettingsView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        return Response({
-            'delivery_fees': {
-                'baseDeliveryFee': 35,
-                'freeDeliveryThreshold': 499,
-                'handlingFee': 15,
-                'defaultEtaMins': 12,
-            },
-            'commission_policy': {
-                'defaultCommissionRate': 10,
-                'newSellerZeroCommissionDays': 30,
-            },
-            'store_support': {
-                'brandName': 'OyoPasal',
-                'tagline': '10–15 MIN DELIVERY',
-                'email': 'oyopasal@gmail.com',
-                'phone': '+977 9818638565',
-                'address': 'New Baneshwor, Kathmandu, Nepal',
-                'hours': '6:00 AM – 11:00 PM Daily',
-            },
-        }, status=status.HTTP_200_OK)
+        from apps.common.admin_views import get_platform_settings_dict
+        cfg = get_platform_settings_dict()
+        return Response(cfg, status=status.HTTP_200_OK)
 
 
 class DbStatusView(APIView):

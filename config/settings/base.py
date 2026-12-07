@@ -15,7 +15,7 @@ load_dotenv(BASE_DIR.parent / '.env')
 sys.path.insert(0, str(BASE_DIR))
 sys.path.insert(0, str(BASE_DIR / 'apps'))
 
-SECRET_KEY = os.getenv('SECRET_KEY', 'insecure-dev-secret-key-oyopasal-super-secure-change-in-prod')
+SECRET_KEY = os.getenv('DJANGO_SECRET_KEY') or os.getenv('SECRET_KEY', 'insecure-dev-secret-key-oyopasal-super-secure-change-in-prod')
 
 DEBUG = os.getenv('DEBUG', 'True') == 'True'
 
@@ -62,6 +62,7 @@ LOCAL_APPS = [
     'apps.reports.apps.ReportsConfig',
     'apps.subscriptions.apps.SubscriptionsConfig',
     'apps.ai.apps.AiConfig',
+    'apps.assistant.apps.AssistantConfig',
     'apps.audit.apps.AuditConfig',
     'apps.promotions.apps.PromotionsConfig',
     'apps.reviews.apps.ReviewsConfig',
@@ -169,6 +170,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'anon': '100/minute',
         'user': '1000/minute',
+        'ai_chat': os.getenv('AI_CHAT_THROTTLE_RATE') or '20/minute',
     },
 }
 
@@ -237,19 +239,27 @@ CACHES = {
     }
 }
 
-# Email Service Configuration (Resend Transactional Email & Local Dev)
-EMAIL_BACKEND = os.getenv(
-    "EMAIL_BACKEND",
-    "django.core.mail.backends.console.EmailBackend"
+# Email Service Configuration (SMTP via env vars, Resend API, or Console fallback)
+EMAIL_HOST = os.getenv('EMAIL_HOST', '').strip()
+EMAIL_PORT = int(os.getenv('EMAIL_PORT') or 587)
+EMAIL_USE_TLS = os.getenv('EMAIL_USE_TLS', 'True').strip().lower() in ('true', '1', 'yes')
+EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '').strip()
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '').strip()
+
+_DEFAULT_EMAIL_BACKEND = (
+    'django.core.mail.backends.smtp.EmailBackend'
+    if (EMAIL_HOST and EMAIL_HOST_USER and EMAIL_HOST_PASSWORD)
+    else 'django.core.mail.backends.console.EmailBackend'
 )
+EMAIL_BACKEND = os.getenv('EMAIL_BACKEND', _DEFAULT_EMAIL_BACKEND)
 DEFAULT_FROM_EMAIL = os.getenv(
-    "DEFAULT_FROM_EMAIL",
-    "notifications@oyopasal.com"
+    'DEFAULT_FROM_EMAIL',
+    EMAIL_HOST_USER or 'notifications@oyopasal.com'
 )
 RESEND_API_KEY = os.getenv('RESEND_API_KEY', '')
 FRONTEND_URL = os.getenv(
-    "FRONTEND_URL",
-    "http://localhost:3000"
+    'FRONTEND_URL',
+    'http://localhost:3000'
 )
 
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0')
@@ -269,6 +279,28 @@ CELERY_BEAT_SCHEDULE = {
 IMAGEKIT_PUBLIC_KEY = os.getenv('IMAGEKIT_PUBLIC_KEY', '')
 IMAGEKIT_PRIVATE_KEY = os.getenv('IMAGEKIT_PRIVATE_KEY', '')
 IMAGEKIT_URL_ENDPOINT = os.getenv('IMAGEKIT_URL_ENDPOINT', '')
+
+# OpenAI AI Shopping Assistant Configuration (Backend-only)
+AI_PROVIDER = (os.getenv('AI_PROVIDER') or 'openai').strip().lower()
+OPENAI_API_KEY = (os.getenv('OPENAI_API_KEY') or '').strip()
+OPENAI_MODEL = (os.getenv('OPENAI_MODEL') or 'gpt-4.1-mini').strip()
+OPENAI_TIMEOUT_SECONDS = float(os.getenv('OPENAI_TIMEOUT_SECONDS') or 30)
+OPENAI_MAX_OUTPUT_TOKENS = int(os.getenv('OPENAI_MAX_OUTPUT_TOKENS') or 800)
+OPENAI_MAX_TOOL_ROUNDS = int(os.getenv('OPENAI_MAX_TOOL_ROUNDS') or 5)
+OPENAI_MAX_HISTORY_MESSAGES = int(os.getenv('OPENAI_MAX_HISTORY_MESSAGES') or 12)
+OPENAI_MAX_RETRIES = int(os.getenv('OPENAI_MAX_RETRIES') or 2)
+
+# Firebase Authentication Configuration (must match frontend Firebase project)
+FIREBASE_PROJECT_ID = (
+    os.getenv('FIREBASE_PROJECT_ID') or os.getenv('GOOGLE_CLOUD_PROJECT') or ''
+).strip()
+FIREBASE_CREDENTIALS_PATH = (
+    os.getenv('FIREBASE_CREDENTIALS_PATH') or os.getenv('GOOGLE_APPLICATION_CREDENTIALS') or ''
+).strip()
+FIREBASE_CLOCK_SKEW_SECONDS = min(
+    60,
+    max(0, int(os.getenv('FIREBASE_CLOCK_SKEW_SECONDS') or 0)),
+)
 
 # Logging Configuration
 LOGGING = {

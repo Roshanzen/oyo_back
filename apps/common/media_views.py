@@ -258,3 +258,28 @@ class MediaAssetDetailView(APIView):
 
         asset.delete()
         return Response({'success': True})
+
+
+def serve_upload_asset(request, path):
+    """
+    Serve uploaded assets seamlessly across MEDIA_ROOT/uploads and workspace public/uploads
+    so historical or newly uploaded image URLs do not 404 across environments.
+    """
+    from pathlib import Path as _Path
+    from django.http import Http404
+    from django.utils._os import safe_join
+    from django.views.static import serve
+
+    candidate_roots = [
+        _Path(settings.MEDIA_ROOT) / 'uploads',
+        _Path(settings.BASE_DIR).parent / 'front' / 'public' / 'uploads',
+        _Path(settings.BASE_DIR).parent / 'public' / 'uploads',
+    ]
+    for root in candidate_roots:
+        try:
+            full_path = _Path(safe_join(str(root), path))
+        except Exception:
+            raise Http404('Invalid asset path.')
+        if full_path.is_file():
+            return serve(request, path, document_root=str(root))
+    return serve(request, path, document_root=str(candidate_roots[0]))

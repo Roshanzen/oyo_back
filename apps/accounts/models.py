@@ -22,6 +22,9 @@ class UserManager(BaseUserManager):
         if not email:
             raise ValueError('The Email field must be set')
         email = self.normalize_email(email).lower()
+        if 'username' in extra_fields:
+            raw_username = (extra_fields.get('username') or '').strip().lower()
+            extra_fields['username'] = raw_username or None
         extra_fields.setdefault('is_active', True)
         extra_fields.setdefault('role', UserRole.CUSTOMER)
 
@@ -53,6 +56,7 @@ class User(AbstractBaseUser, PermissionsMixin, BaseModel):
     Uses email as the unique primary login identifier.
     """
     email = models.EmailField('Email Address', unique=True, db_index=True)
+    username = models.CharField('Username', max_length=64, unique=True, null=True, blank=True, db_index=True)
     phone_number = models.CharField('Phone Number', max_length=20, unique=True, null=True, blank=True, db_index=True)
     first_name = models.CharField('First Name', max_length=150, blank=True)
     last_name = models.CharField('Last Name', max_length=150, blank=True)

@@ -71,6 +71,13 @@ class PaymentProcessingService:
             payment.save(update_fields=['status', 'gateway_payload', 'updated_at'])
             return payment
 
+        verified_amount = verification_result.get('amount_verified')
+        if verified_amount is not None and Decimal(str(verified_amount)) != payment.amount:
+            payment.status = PaymentStatus.FAILED
+            payment.gateway_payload = callback_data
+            payment.save(update_fields=['status', 'gateway_payload', 'updated_at'])
+            return payment
+
         # Mark Payment Success
         payment.status = PaymentStatus.SUCCESS
         payment.gateway_reference = verification_result.get('gateway_reference', '')
@@ -158,8 +165,8 @@ class PaymentProcessingService:
 
         # Trigger automated vendor email notifications upon confirmed payment
         try:
-            from apps.notifications.vendor_notifications import VendorOrderNotificationService
-            VendorOrderNotificationService.notify_vendors_for_order(order)
+            from apps.notifications.email import schedule_vendor_order_notification
+            schedule_vendor_order_notification(order)
         except Exception as notif_err:
             import logging
             logging.getLogger('apps.notifications.vendor').warning("Vendor notification dispatch error on payment verification: %s", notif_err)

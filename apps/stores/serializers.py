@@ -1,6 +1,50 @@
 from rest_framework import serializers
 from apps.stores.models import Store
 
+_PLACEHOLDER_PHONE_DIGITS = {
+    '9800000000', '0000000000', '015544332', '15544332',
+    '9779800000000', '97715544332',
+}
+
+
+def _is_valid_store_phone(raw_phone: str) -> bool:
+    cleaned = (raw_phone or '').strip()
+    if not cleaned:
+        return False
+    digits = ''.join(ch for ch in cleaned if ch.isdigit())
+    if not digits or digits in _PLACEHOLDER_PHONE_DIGITS:
+        return False
+    local = digits[3:] if digits.startswith('977') and len(digits) >= 10 else digits
+    return len(local) >= 7 and local not in _PLACEHOLDER_PHONE_DIGITS
+
+
+def _resolve_store_phone(instance: Store) -> str:
+    if _is_valid_store_phone(getattr(instance, 'contact_phone', '')):
+        return instance.contact_phone.strip()
+    vendor = getattr(instance, 'vendor', None)
+    user = getattr(vendor, 'user', None) if vendor else None
+    if user and _is_valid_store_phone(getattr(user, 'phone_number', '')):
+        return user.phone_number.strip()
+    if vendor:
+        try:
+            app = vendor.seller_applications.order_by('-created_at').first()
+            if app:
+                for candidate in (app.business_contact_phone, app.phone):
+                    if _is_valid_store_phone(candidate):
+                        return candidate.strip()
+        except Exception:
+            pass
+    if user:
+        try:
+            app = user.seller_applications.order_by('-created_at').first()
+            if app:
+                for candidate in (app.business_contact_phone, app.phone):
+                    if _is_valid_store_phone(candidate):
+                        return candidate.strip()
+        except Exception:
+            pass
+    return ''
+
 class StoreDetailSerializer(serializers.ModelSerializer):
     vendor_name = serializers.CharField(source='vendor.business_name', read_only=True)
     vendor_slug = serializers.CharField(source='vendor.slug', read_only=True)
@@ -13,7 +57,7 @@ class StoreDetailSerializer(serializers.ModelSerializer):
         model = Store
         fields = [
             'id', 'name', 'slug', 'description', 'logo_url', 'banner_url', 'logo', 'banner',
-            'contact_email', 'contact_phone', 'address', 'business_hours',
+            'contact_email', 'notification_email', 'contact_phone', 'address', 'business_hours',
             'latitude', 'longitude', 'max_local_delivery_km',
             'shipping_policy', 'return_policy', 'is_active', 'is_verified',
             'vendor_id', 'vendor_name', 'vendor_slug', 'kyc_status', 'created_at'
@@ -123,8 +167,10 @@ class StoreDetailSerializer(serializers.ModelSerializer):
 
         data['gallery'] = gallery
         data['address'] = instance.area_ward or instance.address or (vendor.stores.filter(address__gt='').values_list('address', flat=True).first() if vendor else '') or 'Chapakhel Road, Lalitpur, Nepal'
-        data['phone'] = instance.contact_phone or (vendor.user.phone_number if vendor and hasattr(vendor, 'user') else '') or '+977-1-5544332'
-        data['email'] = instance.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else '') or 'store@oyopasal.com'
+        resolved_phone = _resolve_store_phone(instance)
+        data['phone'] = resolved_phone
+        data['contact_phone'] = resolved_phone
+        data['email'] = instance.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else '') or ''
         data['description'] = instance.short_description or instance.description or (vendor.store_description if vendor else '') or 'Official certified marketplace vendor on OyoPasal providing fast, fresh, high-quality groceries and goods.'
         return data
 
@@ -139,7 +185,7 @@ class StoreListSerializer(serializers.ModelSerializer):
         model = Store
         fields = [
             'id', 'name', 'slug', 'description', 'logo_url', 'banner_url', 'logo', 'banner',
-            'vendor_name', 'is_active', 'is_verified', 'kyc_status'
+            'contact_phone', 'vendor_name', 'is_active', 'is_verified', 'kyc_status'
         ]
 
     def to_representation(self, instance):
@@ -245,8 +291,10 @@ class StoreListSerializer(serializers.ModelSerializer):
 
         data['gallery'] = gallery
         data['address'] = instance.area_ward or instance.address or (vendor.stores.filter(address__gt='').values_list('address', flat=True).first() if vendor else '') or 'Chapakhel Road, Lalitpur, Nepal'
-        data['phone'] = instance.contact_phone or (vendor.user.phone_number if vendor and hasattr(vendor, 'user') else '') or '+977-1-5544332'
-        data['email'] = instance.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else '') or 'store@oyopasal.com'
+        resolved_phone = _resolve_store_phone(instance)
+        data['phone'] = resolved_phone
+        data['contact_phone'] = resolved_phone
+        data['email'] = instance.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else '') or ''
         data['description'] = instance.short_description or instance.description or (vendor.store_description if vendor else '') or 'Official certified marketplace vendor on OyoPasal providing fast, fresh, high-quality groceries and goods.'
         return data
 

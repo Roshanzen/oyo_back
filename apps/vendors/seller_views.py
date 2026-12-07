@@ -871,7 +871,7 @@ class SellerOrdersView(APIView):
 
             snap = parent.shipping_address_snapshot if (parent and parent.shipping_address_snapshot) else {}
             customer_name = snap.get('recipient_name') or customer_name
-            customer_phone = snap.get('recipient_phone') or customer_phone
+            customer_phone = (getattr(parent, 'delivery_phone', '') if parent else '') or snap.get('recipient_phone') or snap.get('phone') or customer_phone
             customer_area = snap.get('municipality') or snap.get('area') or snap.get('district') or ''
             delivery_street = snap.get('tole_street') or snap.get('street', '')
             delivery_city = snap.get('district') or snap.get('city') or ''
@@ -1076,6 +1076,7 @@ class SellerStoreView(APIView):
             'area': getattr(store, 'address', '') or 'Kathmandu',
             'phone': getattr(store, 'contact_phone', '') or (vendor.user.phone_number if hasattr(vendor, 'user') else ''),
             'email': getattr(store, 'contact_email', '') or (vendor.user.email if hasattr(vendor, 'user') else ''),
+            'notification_email': (store.notification_email or '') if store else '',
             'store': {
                 'id': str(store.id) if store else '',
                 'name': store.name if store else vendor.business_name,
@@ -1112,6 +1113,9 @@ class SellerStoreView(APIView):
                 store.contact_phone = request.data['phone']
             if 'area' in request.data:
                 store.address = request.data['area']
+            if 'notification_email' in request.data:
+                raw_notif = str(request.data.get('notification_email') or '').strip()
+                store.notification_email = raw_notif.lower() or None
             store.save()
 
         return Response({
@@ -1126,6 +1130,7 @@ class SellerStoreView(APIView):
                 'rating': 4.8,
                 'logo_url': getattr(vendor, 'logo_url', '') or '',
                 'cover_image_url': getattr(vendor, 'banner_url', '') or '',
+                'notification_email': (store.notification_email or '') if store else '',
             }
         })
 

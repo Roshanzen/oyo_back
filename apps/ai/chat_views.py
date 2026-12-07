@@ -139,9 +139,9 @@ class ChatConciergeView(APIView):
             unit_price = top_item['price']
             qty = 1
             subtotal = unit_price * qty
-            delivery_fee = 0.0 if subtotal >= 499.0 else 35.0
-            handling_fee = 15.0
-            total_amount = subtotal + delivery_fee + handling_fee
+            delivery_fee = 0.0
+            handling_fee = 0.0
+            total_amount = subtotal
 
             is_authenticated = request.user.is_authenticated
             requires_auth_auto_order = not is_authenticated
@@ -176,8 +176,8 @@ class ChatConciergeView(APIView):
                 "coupon_code": None,
                 "subtotal": subtotal,
                 "delivery_fee": delivery_fee,
-                "free_delivery_threshold": 499.0,
-                "handling_fee": handling_fee,
+                "free_delivery_threshold": 0.0,
+                "handling_fee": 0.0,
                 "discount": 0.0,
                 "total_amount": total_amount,
                 "estimated_mins": 15,
@@ -271,8 +271,8 @@ class DirectChatOrderView(APIView):
             if not order_items_data:
                 return Response({"detail": "No valid products found to order."}, status=status.HTTP_400_BAD_REQUEST)
 
-            delivery_fee = Decimal('0.00') if subtotal >= Decimal('499.00') else Decimal('35.00')
-            total_amount = subtotal + delivery_fee
+            delivery_fee = Decimal('0.00')
+            total_amount = subtotal
 
             # Get or create customer profile
             profile, _ = CustomerProfile.objects.get_or_create(user=user)

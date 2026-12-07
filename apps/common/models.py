@@ -80,3 +80,26 @@ class MediaAsset(models.Model):
     def __str__(self):
         return f"{self.filename} ({self.entity_type})"
 
+
+class PlatformSetting(models.Model):
+    """Stores mutable platform-wide governance, delivery, commission, and branding settings."""
+    key = models.CharField(max_length=100, unique=True, db_index=True)
+    value = models.JSONField(default=dict, blank=True)
+    description = models.CharField(max_length=255, blank=True, default='')
+    updated_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='updated_platform_settings'
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['key']
+        verbose_name = 'Platform Setting'
+        verbose_name_plural = 'Platform Settings'
+
+    def __str__(self):
+        return self.key
+

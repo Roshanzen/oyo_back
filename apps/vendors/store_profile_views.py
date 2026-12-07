@@ -135,6 +135,7 @@ def serialize_store_profile(store: Store, request) -> dict:
         'is_approved': is_verified,
         'status': 'APPROVED' if is_verified else (vendor.status if vendor else 'PENDING'),
         'contact_email': store.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else ""),
+        'notification_email': store.notification_email or "",
         'contact_phone': store.contact_phone or (getattr(vendor.user, 'phone_number', '') if vendor and hasattr(vendor, 'user') else ""),
         'created_at': store.created_at.isoformat() if store.created_at else "",
         'updated_at': store.updated_at.isoformat() if store.updated_at else ""
@@ -207,6 +208,18 @@ class SellerStoreProfileView(APIView):
         address = data.get('address') or data.get('area_ward')
         opening_time_val = data.get('opening_time')
         closing_time_val = data.get('closing_time')
+        has_notification_email = 'notification_email' in data
+        raw_notification_email = str(data.get('notification_email') or '').strip()
+        if has_notification_email and raw_notification_email:
+            from django.core.exceptions import ValidationError as DjangoValidationError
+            from django.core.validators import validate_email as django_validate_email
+            try:
+                django_validate_email(raw_notification_email)
+            except DjangoValidationError:
+                return Response({
+                    'success': False,
+                    'detail': 'Please enter a valid notification email address or leave it blank.'
+                }, status=status.HTTP_400_BAD_REQUEST)
 
         if short_description and len(str(short_description).strip()) > 220:
             return Response({
@@ -304,6 +317,9 @@ class SellerStoreProfileView(APIView):
                 clean_addr = str(address).strip()
                 store.address = clean_addr
                 store.area_ward = clean_addr
+
+            if has_notification_email:
+                store.notification_email = raw_notification_email.lower() or None
 
             if opening_time_val is not None:
                 store.opening_time = opening_time

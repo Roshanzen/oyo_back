@@ -133,7 +133,9 @@ class SellerApplication(BaseModel):
         related_name='seller_applications'
     )
     full_name = models.CharField(max_length=150)
-    email = models.EmailField(db_index=True)
+    username = models.CharField(max_length=64, blank=True, db_index=True)
+    email = models.EmailField(blank=True, db_index=True)
+    password_hash = models.CharField(max_length=255, blank=True)
     phone = models.CharField(max_length=20, db_index=True)
     alt_phone = models.CharField(max_length=20, blank=True)
 

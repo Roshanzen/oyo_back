@@ -104,13 +104,13 @@ def normalize_status_to_step_index(raw_status):
     s = str(raw_status).strip().upper().replace(' ', '_').replace('-', '_')
     if s in ['DELIVERED', 'COMPLETED']:
         return 5
-    if s in ['OUT_FOR_DELIVERY', 'SHIPPED', 'DISPATCHED']:
+    if s in ['OUT_FOR_DELIVERY', 'SHIPPED', 'DISPATCHED', 'EN_ROUTE']:
         return 4
     if s in ['READY_FOR_DISPATCH', 'READY_FOR_PICKUP', 'READY_FOR_RIDER_PICKUP']:
         return 3
-    if s in ['PACKED', 'PACKED_BY_VENDOR', 'PROCESSING']:
+    if s in ['PACKED', 'PACKED_BY_VENDOR', 'PACKING', 'PROCESSING']:
         return 2
-    if s in ['CONFIRMED', 'CONFIRMED_BY_VENDOR']:
+    if s in ['CONFIRMED', 'CONFIRMED_BY_VENDOR', 'ACCEPTED']:
         return 1
     return 0  # PENDING, PLACED, ORDER_PLACED, PENDING_PAYMENT
 
@@ -240,7 +240,7 @@ class OrderDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = [
-            'id', 'order_number', 'customer_email', 'status',
+            'id', 'order_number', 'customer_email', 'delivery_phone', 'status',
             'subtotal', 'discount_total', 'delivery_total', 'tax_total',
             'grand_total', 'currency', 'payment_method', 'payment_status',
             'shipping_address_snapshot', 'customer_notes',
@@ -259,11 +259,20 @@ class OrderDetailSerializer(serializers.ModelSerializer):
         street_val = snap.get('street') or snap.get('tole_street') or ''
 
         # Structured delivery_address
+        resolved_phone = (
+            getattr(instance, 'delivery_phone', '')
+            or snap.get('recipient_phone')
+            or snap.get('phone')
+            or (getattr(instance.customer, 'phone_number', '') if getattr(instance, 'customer', None) else '')
+            or ''
+        )
+        ret['delivery_phone'] = resolved_phone
+        ret['customer_phone'] = resolved_phone
         ret['delivery_address'] = {
             'id': str(snap.get('id', 'addr-order')),
             'title': snap.get('title', 'Delivery Address'),
             'recipient_name': snap.get('recipient_name', 'Customer'),
-            'phone': snap.get('recipient_phone') or snap.get('phone', ''),
+            'phone': resolved_phone,
             'street': street_val,
             'area': area_val,
             'city': city_val,
@@ -308,9 +317,9 @@ class OrderDetailSerializer(serializers.ModelSerializer):
         ret['total_amount'] = float(instance.grand_total or 0)
         ret['grand_total'] = float(instance.grand_total or 0)
         ret['subtotal'] = float(instance.subtotal or 0)
-        ret['delivery_fee'] = float(instance.delivery_total or 0)
-        ret['delivery_total'] = float(instance.delivery_total or 0)
-        ret['tax_total'] = float(instance.tax_total or 0)
+        ret['delivery_fee'] = 0.0
+        ret['delivery_total'] = 0.0
+        ret['tax_total'] = 0.0
         ret['handling_fee'] = 0.0
         ret['coupon_discount'] = float(instance.discount_total or 0)
         ret['estimated_delivery_mins'] = 12
@@ -334,18 +343,28 @@ class OrderListSerializer(serializers.ModelSerializer):
         ret = super().to_representation(instance)
         ret['total_amount'] = float(instance.grand_total or 0)
         ret['subtotal'] = float(instance.subtotal or 0)
-        ret['delivery_fee'] = float(instance.delivery_total or 0)
-        ret['handling_fee'] = 15.0
+        ret['delivery_fee'] = 0.0
+        ret['tax_total'] = 0.0
+        ret['handling_fee'] = 0.0
         ret['coupon_discount'] = float(instance.discount_total or 0)
         ret['estimated_delivery_mins'] = 12
         snap = instance.shipping_address_snapshot or {}
         lat_val = snap.get('latitude') or snap.get('lat')
         lng_val = snap.get('longitude') or snap.get('lng')
+        resolved_phone = (
+            getattr(instance, 'delivery_phone', '')
+            or snap.get('recipient_phone')
+            or snap.get('phone')
+            or (getattr(instance.customer, 'phone_number', '') if getattr(instance, 'customer', None) else '')
+            or ''
+        )
+        ret['delivery_phone'] = resolved_phone
+        ret['customer_phone'] = resolved_phone
         ret['delivery_address'] = {
             'id': str(snap.get('id', 'addr-order')),
             'title': snap.get('title', 'Delivery Address'),
             'recipient_name': snap.get('recipient_name', 'Customer'),
-            'phone': snap.get('recipient_phone') or snap.get('phone', ''),
+            'phone': resolved_phone,
             'street': snap.get('tole_street') or snap.get('street', ''),
             'area': snap.get('municipality') or snap.get('area') or snap.get('district') or '',
             'city': snap.get('district') or snap.get('city') or '',
@@ -414,6 +433,9 @@ class CheckoutRequestSerializer(serializers.Serializer):
     address_id = serializers.CharField(required=False, allow_null=True, help_text="ID of customer saved Address")
     shipping_address = serializers.DictField(required=False, allow_null=True, help_text="Inline address dict if address_id not supplied")
     delivery_address = serializers.DictField(required=False, allow_null=True, help_text="Frontend alias for shipping_address")
+    delivery_phone = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Customer delivery mobile phone number")
+    phone_number = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Alias for delivery_phone")
+    phone = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Alias for delivery_phone")
     payment_method = serializers.CharField(default='COD')
     delivery_option = serializers.CharField(required=False, allow_blank=True)
     notes = serializers.CharField(required=False, allow_blank=True)

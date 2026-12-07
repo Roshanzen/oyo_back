@@ -205,21 +205,11 @@ class CartSerializer(serializers.ModelSerializer):
         vendor_groups = list(vendor_groups_map.values())
         subtotal = round(sum(i['total_price'] for i in items_list), 2)
         item_count = sum(i['quantity'] for i in items_list)
-        free_thresh = 499.0
-        delivery_fee = 0.0 if (subtotal >= free_thresh or subtotal == 0) else 35.0
-
-        # Authoritative tax calculation matching CheckoutService formula (per-product tax_rate e.g. 13% VAT)
+        free_thresh = 0.0
+        delivery_fee = 0.0
         tax_total = 0.0
-        for it in cart_items:
-            p = getattr(it.variant, 'product', None) if it.variant else None
-            p_tax = float(getattr(p, 'tax_rate', 0.0) or 0.0) if p else 0.0
-            u_p = float(it.unit_price or (it.variant.selling_price if it.variant else 0.0))
-            t_p = float(it.quantity) * u_p
-            tax_total += round(t_p * (p_tax / 100.0), 2)
-        tax_total = round(tax_total, 2)
-
         handling_fee = 0.0
-        total = round(subtotal + delivery_fee + tax_total, 2)
+        total = round(subtotal, 2)
 
         ret['items'] = items_list
         ret['item_count'] = item_count
@@ -230,7 +220,7 @@ class CartSerializer(serializers.ModelSerializer):
         ret['tax_total'] = tax_total
         ret['tax'] = tax_total
         ret['free_delivery_threshold'] = free_thresh
-        ret['amount_needed_for_free_delivery'] = max(0.0, free_thresh - subtotal)
+        ret['amount_needed_for_free_delivery'] = 0.0
         ret['handling_fee'] = handling_fee
         ret['coupon'] = None
         ret['total'] = total
