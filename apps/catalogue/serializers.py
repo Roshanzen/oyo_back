@@ -10,7 +10,8 @@ from apps.catalogue.models import (
     ProductVariant,
     ProductImage,
     ProductStatus,
-    ProductModerationLog
+    ProductModerationLog,
+    is_edible_category,
 )
 from apps.stores.models import Store
 
@@ -80,12 +81,13 @@ class SubCategorySerializer(serializers.ModelSerializer):
 
 class CategoryCreateSerializer(serializers.ModelSerializer):
     parent_id = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    clear_image = serializers.BooleanField(required=False, default=False, write_only=True)
 
     class Meta:
         model = Category
         fields = [
             'id', 'parent_id', 'name', 'slug', 'description',
-            'icon_url', 'image', 'image_url', 'ordering', 'is_active'
+            'icon_url', 'image', 'image_url', 'clear_image', 'ordering', 'is_active'
         ]
         read_only_fields = ['id']
         extra_kwargs = {
@@ -98,47 +100,97 @@ class CategoryCreateSerializer(serializers.ModelSerializer):
             'image_url': {'required': False, 'allow_blank': True},
         }
 
+    def validate_image_url(self, value):
+        if value is None:
+            return ''
+        trimmed = str(value).strip()
+        if not trimmed:
+            return ''
+        lower = trimmed.lower()
+        blocked_share_hosts = (
+            'share.google',
+            'photos.app.goo.gl',
+            'google.com/imgres',
+            'google.com/search',
+        )
+        if any(marker in lower for marker in blocked_share_hosts):
+            raise serializers.ValidationError(
+                'Please paste a direct image URL (not a Google or webpage share link).'
+            )
+        valid_prefixes = ('http://', 'https://', '/media/', 'media/', '/uploads/', 'uploads/', 'data:image/')
+        if not lower.startswith(valid_prefixes):
+            raise serializers.ValidationError(
+                'Image URL must start with http://, https://, or a valid /media/ path.'
+            )
+        return trimmed
+
     def validate(self, attrs):
-        parent_id_val = attrs.get('parent_id') or self.initial_data.get('parent_id')
-        if parent_id_val and str(parent_id_val).strip() and str(parent_id_val).strip().lower() not in ('none', 'null', ''):
-            from apps.common.utils import is_valid_uuid
-            pid = str(parent_id_val).strip()
-            parent_cat = None
-            if is_valid_uuid(pid):
-                parent_cat = Category.objects.filter(id=pid).first()
-            if not parent_cat:
-                parent_cat = Category.objects.filter(slug=pid).first()
-            if not parent_cat:
-                parent_cat = Category.objects.filter(name__iexact=pid).first()
-            attrs['parent'] = parent_cat
-        else:
-            attrs['parent'] = None
+        has_parent_key = 'parent_id' in attrs or 'parent_id' in self.initial_data
+        if has_parent_key:
+            parent_id_val = attrs.get('parent_id') if 'parent_id' in attrs else self.initial_data.get('parent_id')
+            if parent_id_val and str(parent_id_val).strip() and str(parent_id_val).strip().lower() not in ('none', 'null', ''):
+                from apps.common.utils import is_valid_uuid
+                pid = str(parent_id_val).strip()
+                parent_cat = None
+                if is_valid_uuid(pid):
+                    parent_cat = Category.objects.filter(id=pid).first()
+                if not parent_cat:
+                    parent_cat = Category.objects.filter(slug=pid).first()
+                if not parent_cat:
+                    parent_cat = Category.objects.filter(name__iexact=pid).first()
+                if self.instance and parent_cat and parent_cat.pk == self.instance.pk:
+                    raise serializers.ValidationError({
+                        'parent_id': 'A category cannot be its own parent.'
+                    })
+                attrs['parent'] = parent_cat
+            else:
+                attrs['parent'] = None
 
         name = attrs.get('name')
-        if name:
+        if name is not None:
             attrs['name'] = name.strip()
-        parent = attrs.get('parent')
-        if attrs.get('name') and not parent:
-            norm_name = attrs['name']
+
+        effective_name = attrs.get('name', self.instance.name if self.instance else None)
+        effective_parent = attrs['parent'] if 'parent' in attrs else (self.instance.parent if self.instance else None)
+        if ('name' in attrs or has_parent_key) and effective_name and not effective_parent:
             existing = Category.objects.filter(
                 parent__isnull=True,
-                name__iexact=norm_name
+                name__iexact=effective_name
             )
             if self.instance:
                 existing = existing.exclude(pk=self.instance.pk)
             if existing.exists():
                 raise serializers.ValidationError({
-                    'name': f"A top-level category named '{norm_name}' already exists."
+                    'name': f"A top-level category named '{effective_name}' already exists."
                 })
 
         return attrs
 
     def create(self, validated_data):
         validated_data.pop('parent_id', None)
+        clear_image = validated_data.pop('clear_image', False)
+        if clear_image:
+            validated_data['image'] = None
+            validated_data['image_url'] = ''
+        elif validated_data.get('image') and not validated_data.get('image_url'):
+            validated_data['image_url'] = ''
         return super().create(validated_data)
 
     def update(self, instance, validated_data):
         validated_data.pop('parent_id', None)
+        clear_image = validated_data.pop('clear_image', False)
+        uploaded_file = validated_data.get('image')
+        incoming_url = validated_data.get('image_url')
+
+        if uploaded_file:
+            if not incoming_url:
+                validated_data['image_url'] = ''
+        elif clear_image:
+            validated_data['image'] = None
+            validated_data['image_url'] = ''
+        elif incoming_url:
+            validated_data['image'] = None
+
         return super().update(instance, validated_data)
 
 
@@ -406,7 +458,9 @@ class ProductListSerializer(serializers.ModelSerializer):
         ret['category'] = {
             'id': str(instance.category.id) if instance.category else '',
             'name': instance.category.name if instance.category else 'General',
-            'slug': instance.category.slug if instance.category else 'general'
+            'slug': instance.category.slug if instance.category else 'general',
+            'parent_slug': instance.category.parent.slug if instance.category and instance.category.parent else None,
+            'parent_name': instance.category.parent.name if instance.category and instance.category.parent else None,
         }
         # Ensure vendor object
         vendor_name = instance.vendor.business_name if instance.vendor else 'Local Mart'
@@ -427,10 +481,14 @@ class ProductListSerializer(serializers.ModelSerializer):
                 pass
         ret['vendor'] = {
             'id': str(instance.vendor.slug if instance.vendor else 'v-local'),
-            'name': vendor_name,
+            'slug': str(instance.vendor.slug if instance.vendor else 'v-local'),
+            'name': (store.store_name or store.name) if store and (store.store_name or store.name) else vendor_name,
             'phone': vendor_phone,
             'rating': 4.8,
-            'delivery_time_mins': '10-15 mins'
+            'delivery_time_mins': '10-15 mins',
+            'verified': bool(instance.vendor and instance.vendor.status == 'APPROVED'),
+            'is_online': bool(store.is_active) if store else bool(instance.vendor and instance.vendor.status == 'APPROVED'),
+            'max_local_delivery_km': float(getattr(store, 'max_local_delivery_km', 15.0) or 15.0),
         }
         # Prices
         sel_price = ret.get('selling_price') or '0.00'
@@ -450,8 +508,9 @@ class ProductListSerializer(serializers.ModelSerializer):
         ret['stock'] = ret.get('stock_quantity', 50)
         ret['rating'] = 4.8
         ret['reviews_count'] = 16
-        ret['unit'] = getattr(instance, 'unit', None) or 'piece'
-        ret['is_organic'] = getattr(instance, 'is_organic', False)
+        ret['unit'] = getattr(instance, 'unit', None) or ''
+        ret['order_count'] = int(getattr(instance, 'order_count', 0) or 0)
+        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and is_edible_category(getattr(instance, 'category', None)))
         ret['description'] = instance.short_description or getattr(instance, 'description', '') or ''
         # Sections for homepage carousels
         sec = list(getattr(instance, 'sections', None) or [])
@@ -626,7 +685,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         ret['category'] = {
             'id': str(instance.category.id) if instance.category else '',
             'name': instance.category.name if instance.category else 'General',
-            'slug': instance.category.slug if instance.category else 'general'
+            'slug': instance.category.slug if instance.category else 'general',
+            'parent_slug': instance.category.parent.slug if instance.category and instance.category.parent else None,
+            'parent_name': instance.category.parent.name if instance.category and instance.category.parent else None,
         }
         # Ensure vendor object
         vendor_name = instance.vendor.business_name if instance.vendor else 'Local Mart'
@@ -647,10 +708,14 @@ class ProductDetailSerializer(serializers.ModelSerializer):
                 pass
         ret['vendor'] = {
             'id': str(instance.vendor.slug if instance.vendor else 'v-local'),
-            'name': vendor_name,
+            'slug': str(instance.vendor.slug if instance.vendor else 'v-local'),
+            'name': (store.store_name or store.name) if store and (store.store_name or store.name) else vendor_name,
             'phone': vendor_phone,
             'rating': 4.8,
-            'delivery_time_mins': '10-15 mins'
+            'delivery_time_mins': '10-15 mins',
+            'verified': bool(instance.vendor and instance.vendor.status == 'APPROVED'),
+            'is_online': bool(store.is_active) if store else bool(instance.vendor and instance.vendor.status == 'APPROVED'),
+            'max_local_delivery_km': float(getattr(store, 'max_local_delivery_km', 15.0) or 15.0),
         }
         # Prices from variants
         active_variants = [v for v in instance.variants.all() if v.is_active]
@@ -679,8 +744,9 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         ret['stock'] = ret.get('stock_quantity', 50)
         ret['rating'] = 4.8
         ret['reviews_count'] = 16
-        ret['unit'] = getattr(instance, 'unit', None) or 'piece'
-        ret['is_organic'] = getattr(instance, 'is_organic', False)
+        ret['unit'] = getattr(instance, 'unit', None) or ''
+        ret['order_count'] = int(getattr(instance, 'order_count', 0) or 0)
+        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and is_edible_category(getattr(instance, 'category', None)))
         ret['description'] = getattr(instance, 'description', '') or instance.short_description or ''
         ret['origin'] = 'Kathmandu Valley'
 
@@ -775,7 +841,7 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'slug', 'store', 'category', 'brand', 'name', 'base_sku',
             'short_description', 'description', 'tax_rate', 'status',
-            'is_returnable', 'warranty_info', 'is_featured', 'variants', 'images'
+            'unit', 'is_organic', 'is_returnable', 'warranty_info', 'is_featured', 'variants', 'images'
         ]
         read_only_fields = ['id', 'slug']
 
@@ -920,6 +986,13 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
             if not hasattr(user, 'vendor_profile') or value.vendor != user.vendor_profile:
                 raise serializers.ValidationError("You can only create products in a store belonging to your vendor account.")
         return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        category = attrs.get('category') or getattr(self.instance, 'category', None)
+        if not is_edible_category(category):
+            attrs['is_organic'] = False
+        return attrs
 
     def create(self, validated_data):
         variants_data = validated_data.pop('variants', [])

@@ -149,7 +149,9 @@ class PublicVendorSerializer(serializers.ModelSerializer):
     distance_km = serializers.SerializerMethodField()
     location = serializers.SerializerMethodField()
     image = serializers.SerializerMethodField()
-    cover_image_url = serializers.CharField(source='banner_url', default='')
+    logo_url = serializers.SerializerMethodField()
+    cover_image_url = serializers.SerializerMethodField()
+    max_local_delivery_km = serializers.SerializerMethodField()
     tags = serializers.SerializerMethodField()
     lat = serializers.SerializerMethodField()
     lng = serializers.SerializerMethodField()
@@ -159,8 +161,14 @@ class PublicVendorSerializer(serializers.ModelSerializer):
         fields = (
             'id', 'name', 'slug', 'rating', 'delivery_time_mins', 'verified',
             'approval_status', 'is_online', 'description', 'distance_km',
-            'location', 'image', 'logo_url', 'cover_image_url', 'tags', 'lat', 'lng'
+            'location', 'image', 'logo_url', 'cover_image_url', 'max_local_delivery_km',
+            'tags', 'lat', 'lng'
         )
+
+    def _primary_store(self, obj):
+        if not hasattr(obj, 'stores'):
+            return None
+        return obj.stores.filter(is_active=True).first() or obj.stores.first()
 
     def get_rating(self, obj):
         return 4.8
@@ -175,31 +183,45 @@ class PublicVendorSerializer(serializers.ModelSerializer):
         return obj.status.lower()
 
     def get_is_online(self, obj):
-        return True
+        if hasattr(obj, 'stores') and obj.stores.exists():
+            return obj.stores.filter(is_active=True).exists()
+        return obj.status == 'APPROVED'
 
     def get_distance_km(self, obj):
         return 0.8
 
     def get_location(self, obj):
-        store = obj.stores.first() if hasattr(obj, 'stores') else None
+        store = self._primary_store(obj)
         if store and store.address:
             return store.address
         return obj.business_category or 'Kathmandu'
 
+    def get_logo_url(self, obj):
+        store = self._primary_store(obj)
+        return obj.logo_url or (store.logo_url if store and store.logo_url else '')
+
+    def get_cover_image_url(self, obj):
+        store = self._primary_store(obj)
+        return obj.banner_url or (store.banner_url if store and store.banner_url else '') or self.get_logo_url(obj)
+
+    def get_max_local_delivery_km(self, obj):
+        store = self._primary_store(obj)
+        return float(getattr(store, 'max_local_delivery_km', 15.0) or 15.0)
+
     def get_image(self, obj):
-        return obj.logo_url or obj.banner_url or '/src/assets/images/promo_fresh_produce_1794407354982.jpg'
+        return self.get_cover_image_url(obj) or self.get_logo_url(obj)
 
     def get_tags(self, obj):
         if obj.business_category:
             return [t.strip() for t in obj.business_category.split(',') if t.strip()]
-        return ['Organic', 'Farm Fresh', 'Fast Delivery']
+        return []
 
     def get_lat(self, obj):
-        store = obj.stores.first() if hasattr(obj, 'stores') else None
+        store = self._primary_store(obj)
         return float(store.latitude) if store and store.latitude else 27.7033
 
     def get_lng(self, obj):
-        store = obj.stores.first() if hasattr(obj, 'stores') else None
+        store = self._primary_store(obj)
         return float(store.longitude) if store and store.longitude else 85.3120
 
 

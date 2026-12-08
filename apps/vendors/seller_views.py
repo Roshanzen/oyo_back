@@ -12,7 +12,7 @@ from drf_spectacular.utils import extend_schema
 
 from apps.accounts.models import UserRole
 from apps.vendors.models import VendorProfile, VendorStatus
-from apps.catalogue.models import Product, ProductVariant, ProductImage, Category, ProductStatus
+from apps.catalogue.models import Product, ProductVariant, ProductImage, Category, ProductStatus, is_edible_category
 from apps.catalogue.serializers import ProductListSerializer, ProductDetailSerializer
 from apps.orders.models import Order, VendorSubOrder, OrderItem, OrderStatus
 from apps.inventory.models import InventoryItem, StockMovement
@@ -23,6 +23,14 @@ from apps.warehouse.models import Warehouse
 from apps.common.utils import is_valid_uuid
 from apps.common.services.image_resolver import resolve_image_url
 from apps.common.permissions import IsAuthenticatedVendor
+
+
+def _parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {'true', '1', 'yes', 'on'}
+    return bool(value)
 
 
 def is_valid_image_url(url):
@@ -316,11 +324,10 @@ class SellerProductsView(APIView):
                 'error': {'code': 'INVALID_STOCK', 'message': 'Stock quantity must be a non-negative integer.'}
             }, status=status.HTTP_400_BAD_REQUEST)
 
-        # 5. Unit Validation
-        unit = str(request.data.get('unit', 'piece')).strip()
-        if not unit:
-            unit = 'piece'
-        elif len(unit) > 50:
+        # 5. Unit Validation (optional; defaults to blank for non-grocery items)
+        raw_unit = request.data.get('unit')
+        unit = str(raw_unit).strip() if raw_unit is not None else ''
+        if len(unit) > 50:
             return Response({
                 'success': False,
                 'error': {'code': 'INVALID_UNIT', 'message': 'Unit must be 50 characters or fewer.'}
@@ -376,7 +383,7 @@ class SellerProductsView(APIView):
         valid_gallery_urls = [resolve_image_url(g) for g in valid_gallery_urls]
 
         # 8. Organic Status, Sections & Description
-        is_organic = bool(request.data.get('is_organic', False))
+        is_organic = _parse_bool(request.data.get('is_organic', False)) and is_edible_category(category)
         description = str(request.data.get('description', '')).strip()
         short_description = description[:490] if description else name[:490]
         sections = request.data.get('sections', [])
@@ -594,7 +601,9 @@ class SellerProductDetailView(APIView):
             if 'unit' in request.data:
                 product.unit = str(request.data['unit']).strip()
             if 'is_organic' in request.data:
-                product.is_organic = bool(request.data['is_organic'])
+                product.is_organic = _parse_bool(request.data['is_organic'])
+            if not is_edible_category(product.category):
+                product.is_organic = False
             if 'sections' in request.data and isinstance(request.data['sections'], list):
                 product.sections = request.data['sections']
                 if any(s in product.sections for s in ['best_sellers', 'trending', 'featured']):
@@ -1230,7 +1239,9 @@ class SellerAnalyticsView(APIView):
         category_breakdown = [
             {
                 'name': row['variant__product__category__name'] or 'General',
+                'category': row['variant__product__category__name'] or 'General',
                 'count': row['count'],
+                'units': row['count'],
                 'revenue': float(row['revenue'] or 0.0),
                 'sharePercent': round((float(row['revenue'] or 0.0) / total_cat_rev) * 100, 1)
             }

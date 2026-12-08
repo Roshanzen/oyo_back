@@ -3,9 +3,84 @@ from django.conf import settings
 from django.utils.text import slugify
 from django.db.models.functions import Lower
 from django.core.exceptions import ValidationError
+import re
 from apps.common.models import BaseModel, SoftDeletableModel
 from apps.vendors.models import VendorProfile
 from apps.stores.models import Store
+
+EDIBLE_CATEGORY_SLUGS = frozenset({
+    'groceries',
+    'grocery',
+    'grocery-staples',
+    'fruits',
+    'vegetables',
+    'fruits-vegetables',
+    'fruits-and-vegetables',
+    'dairy',
+    'dairy-bakery',
+    'dairy-eggs',
+    'bakery',
+    'food',
+    'foods',
+    'fresh-produce',
+    'produce',
+    'spices',
+    'grains',
+    'organic-gourmet',
+    'snacks-beverages',
+    'meat-seafood',
+    'beverages',
+    'snacks',
+    'tea-coffee',
+    'honey',
+})
+
+EDIBLE_CATEGORY_TOKENS = frozenset({
+    'groceries',
+    'grocery',
+    'fruit',
+    'fruits',
+    'vegetable',
+    'vegetables',
+    'dairy',
+    'bakery',
+    'food',
+    'foods',
+    'produce',
+    'spice',
+    'spices',
+    'grain',
+    'grains',
+})
+
+
+def is_edible_category(category) -> bool:
+    """
+    Return True if the category (or any ancestor category) represents an edible
+    food/grocery category eligible for the Organic product badge.
+    """
+    current = category
+    seen_ids = set()
+    depth = 0
+    while current is not None and depth < 10:
+        cur_id = getattr(current, 'id', None)
+        if cur_id is not None and cur_id in seen_ids:
+            break
+        if cur_id is not None:
+            seen_ids.add(cur_id)
+
+        slug = (getattr(current, 'slug', '') or '').strip().lower()
+        name = (getattr(current, 'name', '') or '').strip().lower()
+        if slug in EDIBLE_CATEGORY_SLUGS or name in EDIBLE_CATEGORY_SLUGS:
+            return True
+
+        tokens = set(re.split(r'[\s\-_&,/]+', f"{slug} {name}".strip()))
+        if tokens & EDIBLE_CATEGORY_TOKENS:
+            return True
+
+        current = getattr(current, 'parent', None)
+        depth += 1
+    return False
 
 class Category(BaseModel, SoftDeletableModel):
     """
@@ -198,8 +273,9 @@ class Product(BaseModel, SoftDeletableModel):
     )
     unit = models.CharField(
         max_length=50,
-        default='piece',
-        help_text='Product selling unit e.g. kg, gram, litre, piece, pack'
+        default='',
+        blank=True,
+        help_text='Optional product unit or variant spec e.g. kg, ml, Size M, Edition'
     )
     is_organic = models.BooleanField(
         default=False,

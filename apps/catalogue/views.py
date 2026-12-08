@@ -47,6 +47,7 @@ class PublicCategoryListView(generics.ListCreateAPIView):
         )
     ).order_by('ordering', 'name')
     permission_classes = [CanManageCategories]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
     pagination_class = None
 
     def get_queryset(self):
@@ -117,6 +118,7 @@ class PublicCategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = CategoryTreeSerializer
     lookup_field = 'slug'
     permission_classes = [CanManageCategories]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
 
     def get_serializer_class(self):
         if self.request.method in ['PUT', 'PATCH']:
@@ -137,6 +139,53 @@ class PublicCategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
     @extend_schema(summary="Retrieve Category Details")
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
+
+    @extend_schema(summary="Update Category Details")
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop('partial', False)
+        instance = self.get_object()
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        category = serializer.save()
+        out_serializer = CategoryTreeSerializer(category, context={'request': request})
+        return Response({
+            'success': True,
+            'message': f"Category '{category.name}' updated successfully.",
+            'category': out_serializer.data,
+        }, status=status.HTTP_200_OK)
+
+    @extend_schema(summary="Delete or Archive Category")
+    def delete(self, request, *args, **kwargs):
+        lookup = self.kwargs.get(self.lookup_field) or self.kwargs.get('slug')
+        from apps.common.utils import is_valid_uuid
+        cat = Category.objects.filter(slug=lookup).first()
+        if not cat and is_valid_uuid(lookup):
+            cat = Category.objects.filter(id=lookup).first()
+        if not cat:
+            soft_deleted = Category.all_objects.filter(slug=lookup).first()
+            if not soft_deleted and is_valid_uuid(lookup):
+                soft_deleted = Category.all_objects.filter(id=lookup).first()
+            if soft_deleted:
+                return Response({
+                    'success': True,
+                    'already_deleted': True,
+                    'message': f"Category '{soft_deleted.name}' was already removed."
+                }, status=status.HTTP_200_OK)
+            from rest_framework.exceptions import NotFound
+            raise NotFound("Category not found.")
+
+        cat_name = cat.name
+        for sub in cat.subcategories.all():
+            sub.is_active = False
+            sub.save(update_fields=['is_active'])
+            sub.delete()
+        cat.is_active = False
+        cat.save(update_fields=['is_active'])
+        cat.delete()
+        return Response({
+            'success': True,
+            'message': f"Category '{cat_name}' removed."
+        }, status=status.HTTP_200_OK)
 
 
 class PublicBrandListView(generics.ListAPIView):
@@ -167,9 +216,8 @@ class PublicProductListView(generics.ListAPIView):
     def get_queryset(self):
         qs = Product.objects.filter(
             status=ProductStatus.APPROVED,
-            store__is_active=True
-        ).exclude(
-            vendor__status__in=['SUSPENDED', 'REJECTED']
+            store__is_active=True,
+            vendor__status='APPROVED'
         ).select_related('category', 'brand', 'vendor', 'store').prefetch_related(
             'variants', 'variants__images', 'variants__inventory_records', 'images'
         )
