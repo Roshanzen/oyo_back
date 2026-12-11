@@ -1,3 +1,4 @@
+import uuid
 from decimal import Decimal
 from django.db import transaction
 from django.utils.text import slugify
@@ -150,6 +151,22 @@ class CategoryCreateSerializer(serializers.ModelSerializer):
         if name is not None:
             attrs['name'] = name.strip()
 
+        slug_val = str(attrs.get('slug') or '').strip()
+        if slug_val:
+            attrs['slug'] = slug_val
+            slug_existing = Category.objects.filter(slug=slug_val)
+            if self.instance:
+                slug_existing = slug_existing.exclude(pk=self.instance.pk)
+            if slug_existing.exists():
+                raise serializers.ValidationError({
+                    'slug': f"A category with slug '{slug_val}' already exists."
+                })
+            for old_cat in Category.all_objects.filter(is_deleted=True, slug=slug_val):
+                suffix = f"-del-{uuid.uuid4().hex[:6]}"
+                old_cat.name = f"{old_cat.name}{suffix}"[:150]
+                old_cat.slug = f"{old_cat.slug}{suffix}"[:180]
+                old_cat.save(update_fields=['name', 'slug'])
+
         effective_name = attrs.get('name', self.instance.name if self.instance else None)
         effective_parent = attrs['parent'] if 'parent' in attrs else (self.instance.parent if self.instance else None)
         if ('name' in attrs or has_parent_key) and effective_name and not effective_parent:
@@ -163,6 +180,15 @@ class CategoryCreateSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({
                     'name': f"A top-level category named '{effective_name}' already exists."
                 })
+            for old_cat in Category.all_objects.filter(
+                is_deleted=True,
+                parent__isnull=True,
+                name__iexact=effective_name
+            ):
+                suffix = f"-del-{uuid.uuid4().hex[:6]}"
+                old_cat.name = f"{old_cat.name}{suffix}"[:150]
+                old_cat.slug = f"{old_cat.slug}{suffix}"[:180]
+                old_cat.save(update_fields=['name', 'slug'])
 
         return attrs
 

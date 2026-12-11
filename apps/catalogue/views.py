@@ -1,3 +1,4 @@
+import uuid
 from django.db import transaction
 from django.db.models import Q, Prefetch, Count
 from django.utils import timezone
@@ -175,12 +176,17 @@ class PublicCategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
             raise NotFound("Category not found.")
 
         cat_name = cat.name
+        suffix = f"-del-{uuid.uuid4().hex[:6]}"
         for sub in cat.subcategories.all():
             sub.is_active = False
-            sub.save(update_fields=['is_active'])
+            sub.slug = f"{sub.slug}{suffix}"[:180]
+            sub.name = f"{sub.name}{suffix}"[:150]
+            sub.save(update_fields=['is_active', 'slug', 'name'])
             sub.delete()
         cat.is_active = False
-        cat.save(update_fields=['is_active'])
+        cat.slug = f"{cat.slug}{suffix}"[:180]
+        cat.name = f"{cat.name}{suffix}"[:150]
+        cat.save(update_fields=['is_active', 'slug', 'name'])
         cat.delete()
         return Response({
             'success': True,

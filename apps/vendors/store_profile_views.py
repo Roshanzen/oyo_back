@@ -16,7 +16,7 @@ class CsrfExemptSessionAuthentication(SessionAuthentication):
     def enforce_csrf(self, request):
         return
 
-from apps.common.permissions import IsApprovedVendor
+from apps.common.permissions import IsApprovedVendor, IsAuthenticatedVendor
 from apps.common.media_views import detect_image_type
 from apps.stores.models import Store, StoreGalleryImage
 from apps.vendors.models import VendorProfile
@@ -181,7 +181,7 @@ class SellerStoreProfileView(APIView):
     PATCH: Updates store name, description, location, hours, logo, cover banner, and gallery.
     """
     authentication_classes = [JWTAuthentication, CsrfExemptSessionAuthentication]
-    permission_classes = [IsAuthenticated, IsApprovedVendor]
+    permission_classes = [IsAuthenticated, IsAuthenticatedVendor]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     @extend_schema(summary="Get Vendor Store Profile", responses={200: dict, 403: dict, 404: dict})

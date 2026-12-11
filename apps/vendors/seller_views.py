@@ -15,7 +15,7 @@ from apps.vendors.models import VendorProfile, VendorStatus
 from apps.catalogue.models import Product, ProductVariant, ProductImage, Category, ProductStatus, is_edible_category
 from apps.catalogue.serializers import ProductListSerializer, ProductDetailSerializer
 from apps.orders.models import Order, VendorSubOrder, OrderItem, OrderStatus
-from apps.inventory.models import InventoryItem, StockMovement
+from apps.inventory.models import InventoryItem, StockMovement, StockMovementType
 from apps.reviews.models import ProductReview
 from apps.stores.models import Store
 from apps.warehouse.models import Warehouse
@@ -31,6 +31,21 @@ def _parse_bool(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {'true', '1', 'yes', 'on'}
     return bool(value)
+
+
+def _get_or_create_default_warehouse():
+    warehouse = Warehouse.objects.filter(is_active=True).first()
+    if not warehouse:
+        warehouse = Warehouse.objects.create(
+            name="Central KTM Hub",
+            code="KTM-HUB-01",
+            district="Kathmandu",
+            city="Kathmandu",
+            address_line="Kathmandu Valley",
+            is_active=True,
+            is_default=True,
+        )
+    return warehouse
 
 
 def is_valid_image_url(url):
@@ -185,6 +200,9 @@ class SellerDashboardView(APIView):
         effective_status = 'APPROVED' if is_approved else (vendor.status or 'PENDING')
         approval_status = 'approved' if is_approved else effective_status.lower()
 
+        resolved_logo = vendor.logo_url or (store.logo.url if store and store.logo else (store.logo_url if store else '')) or ''
+        resolved_banner = getattr(vendor, 'banner_url', '') or (store.cover_banner.url if store and store.cover_banner else (store.banner_url if store else '')) or ''
+
         vendor_data = {
             'id': str(vendor.id),
             'name': vendor.business_name,
@@ -202,8 +220,8 @@ class SellerDashboardView(APIView):
             'delivery_time_mins': '10-15 mins',
             'rating': round(float(avg_rating), 1),
             'description': vendor.store_description or (store.description if store else ''),
-            'logo_url': vendor.logo_url or '',
-            'cover_image_url': getattr(vendor, 'banner_url', '') or '',
+            'logo_url': resolved_logo,
+            'cover_image_url': resolved_banner,
             'area': store.address if store else 'Kathmandu',
             'store': {
                 'id': str(store.id) if store else '',
@@ -429,8 +447,11 @@ class SellerProductsView(APIView):
                 warehouse = Warehouse.objects.create(
                     name="Central KTM Hub",
                     code="KTM-HUB-01",
-                    address="Kathmandu Valley",
-                    is_active=True
+                    district="Kathmandu",
+                    city="Kathmandu",
+                    address_line="Kathmandu Valley",
+                    is_active=True,
+                    is_default=True,
                 )
 
             variants_input = request.data.get('variants')
@@ -447,9 +468,14 @@ class SellerProductsView(APIView):
                     c_name = str(v_item.get('color') or v_item.get('color_name') or '').strip()
                     c_code = str(v_item.get('color_code') or v_item.get('color_value') or '').strip()
                     s_name = str(v_item.get('size') or '').strip()
-                    v_sell = Decimal(str(v_item.get('price') or v_item.get('discounted_price') or discounted_price))
-                    v_reg = Decimal(str(v_item.get('original_price') or v_item.get('regular_price') or original_price))
-                    v_stock = int(v_item.get('stock') or v_item.get('stock_quantity') or stock)
+                    raw_v_sell = v_item.get('price') if v_item.get('price') is not None else v_item.get('discounted_price')
+                    v_sell = Decimal(str(raw_v_sell)) if raw_v_sell is not None and str(raw_v_sell).strip() != '' else discounted_price
+
+                    raw_v_reg = v_item.get('original_price') if v_item.get('original_price') is not None else v_item.get('regular_price')
+                    v_reg = Decimal(str(raw_v_reg)) if raw_v_reg is not None and str(raw_v_reg).strip() != '' else original_price
+
+                    raw_v_stock = v_item.get('stock') if v_item.get('stock') is not None else v_item.get('stock_quantity')
+                    v_stock = int(raw_v_stock) if raw_v_stock is not None and str(raw_v_stock).strip() != '' else stock
                     v_img = str(v_item.get('image_url') or '').strip()
                     v_sku = str(v_item.get('sku') or f"{base_sku}-V{idx+1}")
 
@@ -530,7 +556,7 @@ class SellerProductsView(APIView):
                         ordering=idx + 1
                     )
 
-        serialized = ProductListSerializer(product).data
+        serialized = ProductListSerializer(product, context={'request': request}).data
         return Response({
             'success': True,
             'message': 'Product published successfully.',
@@ -610,19 +636,33 @@ class SellerProductDetailView(APIView):
                     product.is_featured = True
             product.save()
 
+            variant = product.variants.first()
             variants_payload = request.data.get('variants')
             if variants_payload is not None and isinstance(variants_payload, list) and len(variants_payload) > 0:
-                warehouse = Warehouse.objects.filter(is_active=True).first()
-                product.variants.all().delete()
+                warehouse = _get_or_create_default_warehouse()
+                incoming_ids = {str(v.get('id')) for v in variants_payload if v.get('id')}
+                for old_v in product.variants.all():
+                    if str(old_v.id) not in incoming_ids:
+                        old_v.sku = f"{old_v.sku}-DEL-{uuid.uuid4().hex[:6]}"[:100]
+                        old_v.save(update_fields=['sku'])
+                        old_v.delete()
+
                 for idx, v_item in enumerate(variants_payload):
                     c_name = str(v_item.get('color') or v_item.get('color_name') or '').strip()
                     c_code = str(v_item.get('color_code') or v_item.get('color_value') or '').strip()
                     s_name = str(v_item.get('size') or '').strip()
-                    v_sell = Decimal(str(v_item.get('price') or v_item.get('discounted_price') or '100'))
-                    v_reg = Decimal(str(v_item.get('original_price') or v_item.get('regular_price') or v_sell))
+
+                    raw_v_sell = v_item.get('price') if v_item.get('price') is not None else v_item.get('discounted_price')
+                    v_sell = Decimal(str(raw_v_sell)) if raw_v_sell is not None and str(raw_v_sell).strip() != '' else Decimal('100')
+
+                    raw_v_reg = v_item.get('original_price') if v_item.get('original_price') is not None else v_item.get('regular_price')
+                    v_reg = Decimal(str(raw_v_reg)) if raw_v_reg is not None and str(raw_v_reg).strip() != '' else v_sell
                     if v_reg < v_sell:
                         v_reg = v_sell
-                    v_stock = int(v_item.get('stock') or v_item.get('stock_quantity') or 20)
+
+                    raw_v_stock = v_item.get('stock') if v_item.get('stock') is not None else v_item.get('stock_quantity')
+                    v_stock = int(raw_v_stock) if raw_v_stock is not None and str(raw_v_stock).strip() != '' else 20
+
                     v_img = str(v_item.get('image_url') or '').strip()
                     v_sku = str(v_item.get('sku') or f"{product.base_sku}-V{idx+1}")
 
@@ -640,23 +680,67 @@ class SellerProductDetailView(APIView):
                     if v_img:
                         attrs['image_url'] = v_img
 
-                    new_v = ProductVariant.objects.create(
-                        product=product,
-                        sku=v_sku,
-                        regular_price=v_reg,
-                        selling_price=v_sell,
-                        attributes=attrs,
-                        is_default=(idx == 0),
-                        is_active=bool(v_item.get('is_active', True))
-                    )
-                    if warehouse:
-                        InventoryItem.objects.create(
-                            variant=new_v,
-                            warehouse=warehouse,
-                            quantity_on_hand=v_stock,
-                            reorder_threshold=5
+                    v_id = v_item.get('id')
+                    existing_v = None
+                    if v_id and is_valid_uuid(str(v_id)):
+                        existing_v = ProductVariant.all_objects.filter(product=product, id=str(v_id)).first()
+                    if not existing_v:
+                        existing_v = ProductVariant.all_objects.filter(product=product, sku=v_sku).first()
+
+                    orphan_qs = ProductVariant.all_objects.filter(sku=v_sku, is_deleted=True)
+                    if existing_v:
+                        orphan_qs = orphan_qs.exclude(id=existing_v.id)
+                    for orphan in orphan_qs:
+                        orphan.sku = f"{orphan.sku}-DEL-{uuid.uuid4().hex[:6]}"[:100]
+                        orphan.save(update_fields=['sku'])
+
+                    is_active_val = bool(v_item.get('is_active', True))
+                    if existing_v:
+                        if existing_v.is_deleted:
+                            existing_v.is_deleted = False
+                            existing_v.deleted_at = None
+                        existing_v.sku = v_sku
+                        existing_v.regular_price = v_reg
+                        existing_v.selling_price = v_sell
+                        existing_v.attributes = attrs
+                        existing_v.is_default = (idx == 0)
+                        existing_v.is_active = is_active_val
+                        existing_v.save()
+                        new_v = existing_v
+                    else:
+                        new_v = ProductVariant.objects.create(
+                            product=product,
+                            sku=v_sku,
+                            regular_price=v_reg,
+                            selling_price=v_sell,
+                            attributes=attrs,
+                            is_default=(idx == 0),
+                            is_active=is_active_val
                         )
-                    if v_img and is_valid_image_url(v_img):
+
+                    inv_item, inv_created = InventoryItem.objects.get_or_create(
+                        variant=new_v,
+                        warehouse=warehouse,
+                        defaults={
+                            'quantity_on_hand': v_stock,
+                            'reorder_threshold': 5
+                        }
+                    )
+                    old_qty = 0 if inv_created else inv_item.quantity_on_hand
+                    if inv_item.quantity_on_hand != v_stock:
+                        inv_item.quantity_on_hand = v_stock
+                        inv_item.save(update_fields=['quantity_on_hand', 'updated_at'])
+                    delta = v_stock - old_qty
+                    if delta != 0:
+                        StockMovement.objects.create(
+                            inventory_item=inv_item,
+                            movement_type=StockMovementType.ADJUSTMENT,
+                            quantity=delta,
+                            balance_after=inv_item.quantity_on_hand,
+                            notes=f"Variant stock adjusted during product update ({new_v.sku})",
+                            created_by=request.user if request.user.is_authenticated else None,
+                        )
+                    if v_img and is_valid_image_url(v_img) and not ProductImage.objects.filter(product=product, variant=new_v, image_url=v_img).exists():
                         ProductImage.objects.create(
                             product=product,
                             variant=new_v,
@@ -664,6 +748,7 @@ class SellerProductDetailView(APIView):
                             is_primary=False,
                             ordering=idx + 5
                         )
+                variant = product.variants.filter(is_default=True).first() or product.variants.first()
             else:
                 variant = product.variants.first()
                 if variant:
@@ -763,49 +848,67 @@ class SellerProductDetailView(APIView):
         })
 
 
+def _resolve_vendor_product(request, id, forbidden_msg='You cannot update products of another vendor.'):
+    vendor, err_resp = resolve_authenticated_vendor(request)
+    if err_resp:
+        return None, None, err_resp
+    product = Product.objects.filter(id=id).first() if is_valid_uuid(id) else Product.objects.filter(slug=id).first()
+    if not product:
+        return None, vendor, Response({'success': False, 'message': 'Product not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if product.vendor != vendor and getattr(request.user, 'role', '') not in ADMIN_ROLES and not request.user.is_staff:
+        return None, vendor, Response({
+            'success': False,
+            'error': {'code': 'FORBIDDEN', 'message': forbidden_msg}
+        }, status=status.HTTP_403_FORBIDDEN)
+    return product, vendor, None
+
+
 class SellerToggleStockView(APIView):
     """Quick toggle in_stock status for a product or variant."""
     permission_classes = [IsAuthenticatedVendor]
 
     def patch(self, request, id):
-        vendor, err_resp = resolve_authenticated_vendor(request)
+        product, _, err_resp = _resolve_vendor_product(request, id)
         if err_resp:
             return err_resp
-        product = Product.objects.filter(id=id).first() if is_valid_uuid(id) else Product.objects.filter(slug=id).first()
-        if not product:
-            return Response({'success': False, 'message': 'Product not found.'}, status=status.HTTP_404_NOT_FOUND)
-        if product.vendor != vendor and getattr(request.user, 'role', '') not in ADMIN_ROLES and not request.user.is_staff:
-            return Response({
-                'success': False,
-                'error': {'code': 'FORBIDDEN', 'message': 'You cannot update products of another vendor.'}
-            }, status=status.HTTP_403_FORBIDDEN)
 
         variant_id = request.data.get('variant_id')
-        variant = None
-        if variant_id:
-            variant = product.variants.filter(id=variant_id).first()
+        variant = product.variants.filter(id=variant_id).first() if variant_id else None
         if not variant:
             variant = product.variants.first()
 
         new_status = True
         if variant:
-            warehouse = Warehouse.objects.filter(is_active=True).first()
-            inv, _ = InventoryItem.objects.get_or_create(
+            warehouse = _get_or_create_default_warehouse()
+            inv, inv_created = InventoryItem.objects.get_or_create(
+                warehouse=warehouse,
                 variant=variant,
-                defaults={'warehouse': warehouse, 'quantity_on_hand': 25, 'reorder_threshold': 5}
+                defaults={'quantity_on_hand': 0, 'reorder_threshold': 5}
             )
-            if inv.quantity_on_hand > 0:
-                inv.quantity_on_hand = 0
+            old_qty = 0 if inv_created else inv.quantity_on_hand
+            if old_qty > 0:
+                new_qty = 0
                 new_status = False
             else:
-                inv.quantity_on_hand = 25
+                new_qty = 25
                 new_status = True
+            inv.quantity_on_hand = new_qty
             inv.save(update_fields=['quantity_on_hand', 'updated_at'])
+            delta = new_qty - old_qty
+            if delta != 0:
+                StockMovement.objects.create(
+                    inventory_item=inv,
+                    movement_type=StockMovementType.ADJUSTMENT,
+                    quantity=delta,
+                    balance_after=inv.quantity_on_hand,
+                    notes=f"Stock toggled ({'In Stock' if new_status else 'Out of Stock'}) for {variant.sku}",
+                    created_by=request.user if request.user.is_authenticated else None,
+                )
 
         return Response({
             'success': True,
             'in_stock': new_status,
-            'product': ProductListSerializer(product).data
+            'product': ProductListSerializer(product, context={'request': request}).data
         })
 
 
@@ -814,44 +917,127 @@ class SellerRestockView(APIView):
     permission_classes = [IsAuthenticatedVendor]
 
     def patch(self, request, id):
-        vendor, err_resp = resolve_authenticated_vendor(request)
+        product, _, err_resp = _resolve_vendor_product(request, id)
         if err_resp:
             return err_resp
-        product = Product.objects.filter(id=id).first() if is_valid_uuid(id) else Product.objects.filter(slug=id).first()
-        if not product:
-            return Response({'success': False, 'message': 'Product not found.'}, status=status.HTTP_404_NOT_FOUND)
-        if product.vendor != vendor and getattr(request.user, 'role', '') not in ADMIN_ROLES and not request.user.is_staff:
-            return Response({
-                'success': False,
-                'error': {'code': 'FORBIDDEN', 'message': 'You cannot update products of another vendor.'}
-            }, status=status.HTTP_403_FORBIDDEN)
 
         add_stock = int(request.data.get('add_stock', 25))
         variant_id = request.data.get('variant_id')
-        variant = None
-        if variant_id:
-            variant = product.variants.filter(id=variant_id).first()
+        variant = product.variants.filter(id=variant_id).first() if variant_id else None
         if not variant:
             variant = product.variants.first()
 
         stock_val = add_stock
         if variant:
-            warehouse = Warehouse.objects.filter(is_active=True).first()
-            inv, _ = InventoryItem.objects.get_or_create(
+            warehouse = _get_or_create_default_warehouse()
+            inv, inv_created = InventoryItem.objects.get_or_create(
+                warehouse=warehouse,
                 variant=variant,
-                defaults={'warehouse': warehouse, 'quantity_on_hand': 0, 'reorder_threshold': 5}
+                defaults={'quantity_on_hand': 0, 'reorder_threshold': 5}
             )
-            inv.quantity_on_hand += add_stock
+            old_qty = 0 if inv_created else inv.quantity_on_hand
+            new_qty = old_qty + add_stock
+            inv.quantity_on_hand = new_qty
             inv.save(update_fields=['quantity_on_hand', 'updated_at'])
             stock_val = inv.quantity_on_hand
+            delta = new_qty - old_qty
+            if delta != 0:
+                StockMovement.objects.create(
+                    inventory_item=inv,
+                    movement_type=StockMovementType.ADJUSTMENT,
+                    quantity=delta,
+                    balance_after=inv.quantity_on_hand,
+                    notes=f"Restocked {add_stock} units for {variant.sku}",
+                    created_by=request.user if request.user.is_authenticated else None,
+                )
 
         return Response({
             'success': True,
             'message': f'Added {add_stock} units to inventory.',
             'stock': stock_val,
             'in_stock': stock_val > 0,
-            'product': ProductListSerializer(product).data
+            'product': ProductListSerializer(product, context={'request': request}).data
         })
+
+
+class SellerProductImagesView(APIView):
+    """Add or promote an image on a vendor product."""
+    permission_classes = [IsAuthenticatedVendor]
+
+    def post(self, request, id):
+        product, _, err_resp = _resolve_vendor_product(request, id)
+        if err_resp:
+            return err_resp
+
+        image_url = str(request.data.get('image_url') or '').strip()
+        is_primary = _parse_bool(request.data.get('is_primary', False))
+        if not image_url or not is_valid_image_url(image_url):
+            return Response({
+                'success': False,
+                'error': {'code': 'INVALID_IMAGE_URL', 'message': 'Valid image URL or uploaded media path is required.'}
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        resolved_url = resolve_image_url(image_url)
+        existing_img = product.images.filter(image_url__in=[resolved_url, image_url]).first()
+
+        if not existing_img and product.images.count() >= 6:
+            return Response({
+                'success': False,
+                'error': {'code': 'MAX_IMAGES_EXCEEDED', 'message': 'A maximum of 6 images is allowed per product.'}
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            if is_primary:
+                product.images.filter(is_primary=True).update(is_primary=False)
+            if existing_img:
+                if is_primary and not existing_img.is_primary:
+                    existing_img.is_primary = True
+                    existing_img.ordering = 0
+                    existing_img.save(update_fields=['is_primary', 'ordering', 'updated_at'])
+            else:
+                make_primary = is_primary or not product.images.filter(is_primary=True).exists()
+                ProductImage.objects.create(
+                    product=product,
+                    variant=product.variants.first(),
+                    image_url=resolved_url,
+                    is_primary=make_primary,
+                    ordering=0 if make_primary else (product.images.count() + 1),
+                )
+
+        product.refresh_from_db()
+        return Response({
+            'success': True,
+            'product': ProductListSerializer(product, context={'request': request}).data
+        }, status=status.HTTP_201_CREATED)
+
+
+class SellerProductImageDetailView(APIView):
+    """Delete an image from a vendor product."""
+    permission_classes = [IsAuthenticatedVendor]
+
+    def delete(self, request, id, image_id):
+        product, _, err_resp = _resolve_vendor_product(request, id)
+        if err_resp:
+            return err_resp
+
+        img = product.images.filter(id=image_id).first() if is_valid_uuid(str(image_id)) else None
+        if not img:
+            return Response({'success': False, 'message': 'Product image not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            was_primary = img.is_primary
+            img.delete()
+            if was_primary or not product.images.filter(is_primary=True).exists():
+                first_img = product.images.order_by('ordering', 'created_at').first()
+                if first_img:
+                    first_img.is_primary = True
+                    first_img.save(update_fields=['is_primary', 'updated_at'])
+
+        product.refresh_from_db()
+        return Response({
+            'success': True,
+            'product': ProductListSerializer(product, context={'request': request}).data
+        }, status=status.HTTP_200_OK)
 
 
 class SellerOrdersView(APIView):
@@ -1063,6 +1249,9 @@ class SellerStoreView(APIView):
         effective_status = 'APPROVED' if is_approved else (vendor.status or 'PENDING')
         approval_status = 'approved' if is_approved else effective_status.lower()
 
+        resolved_logo = getattr(vendor, 'logo_url', '') or (store.logo.url if store and store.logo else (store.logo_url if store else '')) or ''
+        resolved_banner = getattr(vendor, 'banner_url', '') or (store.cover_banner.url if store and store.cover_banner else (store.banner_url if store else '')) or ''
+
         vendor_data = {
             'id': str(vendor.id),
             'name': vendor.business_name,
@@ -1076,12 +1265,12 @@ class SellerStoreView(APIView):
             'kyc_status': 'verified' if is_approved else 'pending',
             'description': vendor.store_description or (store.description if store else ''),
             'is_online': store.is_active if store else True,
-            'open_time': '06:00',
-            'close_time': '22:00',
+            'open_time': store.opening_time.strftime('%H:%M') if store and store.opening_time else '06:00',
+            'close_time': store.closing_time.strftime('%H:%M') if store and store.closing_time else '22:00',
             'delivery_time_mins': '10-15 mins',
             'rating': round(float(avg_rating), 1),
-            'logo_url': getattr(vendor, 'logo_url', '') or '',
-            'cover_image_url': getattr(vendor, 'banner_url', '') or '',
+            'logo_url': resolved_logo,
+            'cover_image_url': resolved_banner,
             'area': getattr(store, 'address', '') or 'Kathmandu',
             'phone': getattr(store, 'contact_phone', '') or (vendor.user.phone_number if hasattr(vendor, 'user') else ''),
             'email': getattr(store, 'contact_email', '') or (vendor.user.email if hasattr(vendor, 'user') else ''),
@@ -1116,6 +1305,13 @@ class SellerStoreView(APIView):
 
         store = vendor.stores.first()
         if store:
+            if 'description' in request.data:
+                store.description = request.data['description']
+                store.short_description = str(request.data['description'])[:220]
+            if 'logo_url' in request.data:
+                store.logo_url = request.data['logo_url']
+            if 'cover_image_url' in request.data:
+                store.banner_url = request.data['cover_image_url']
             if 'is_online' in request.data:
                 store.is_active = bool(request.data['is_online'])
             if 'phone' in request.data:

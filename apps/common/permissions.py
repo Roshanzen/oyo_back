@@ -181,7 +181,7 @@ class CanManageCategories(permissions.BasePermission):
         if user.is_superuser or user.is_staff:
             return True
 
-        admin_roles = {'SUPER_ADMIN', 'OPERATIONS_ADMIN'}
+        admin_roles = {'SUPER_ADMIN', 'ADMIN', 'OPERATIONS_ADMIN'}
         if getattr(user, 'role', None) in admin_roles:
             return True
 

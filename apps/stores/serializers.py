@@ -90,23 +90,27 @@ class StoreDetailSerializer(serializers.ModelSerializer):
                 pass
 
         request = self.context.get('request')
+        vendor_logo = getattr(instance.vendor, 'logo_url', '') if getattr(instance, 'vendor', None) else ''
+        vendor_banner = getattr(instance.vendor, 'banner_url', '') if getattr(instance, 'vendor', None) else ''
 
         # Resolved media URLs
         if instance.logo:
             data['logo'] = request.build_absolute_uri(instance.logo.url) if request else instance.logo.url
             data['logo_url'] = data['logo']
-        elif instance.logo_url:
-            data['logo'] = instance.logo_url
-            data['logo_url'] = instance.logo_url
+        elif instance.logo_url or vendor_logo:
+            resolved_logo = instance.logo_url or vendor_logo
+            data['logo'] = resolved_logo
+            data['logo_url'] = resolved_logo
 
         if instance.cover_banner:
             data['banner'] = request.build_absolute_uri(instance.cover_banner.url) if request else instance.cover_banner.url
             data['banner_url'] = data['banner']
             data['cover_banner'] = data['banner']
-        elif instance.banner_url:
-            data['banner'] = instance.banner_url
-            data['banner_url'] = instance.banner_url
-            data['cover_banner'] = instance.banner_url
+        elif instance.banner_url or vendor_banner:
+            resolved_banner = instance.banner_url or vendor_banner
+            data['banner'] = resolved_banner
+            data['banner_url'] = resolved_banner
+            data['cover_banner'] = resolved_banner
 
         data['rating'] = avg_rating
         data['delivery_time_mins'] = '10-15 mins'
@@ -214,23 +218,27 @@ class StoreListSerializer(serializers.ModelSerializer):
                 pass
 
         request = self.context.get('request')
+        vendor_logo = getattr(instance.vendor, 'logo_url', '') if getattr(instance, 'vendor', None) else ''
+        vendor_banner = getattr(instance.vendor, 'banner_url', '') if getattr(instance, 'vendor', None) else ''
 
         # Resolved media URLs
         if instance.logo:
             data['logo'] = request.build_absolute_uri(instance.logo.url) if request else instance.logo.url
             data['logo_url'] = data['logo']
-        elif instance.logo_url:
-            data['logo'] = instance.logo_url
-            data['logo_url'] = instance.logo_url
+        elif instance.logo_url or vendor_logo:
+            resolved_logo = instance.logo_url or vendor_logo
+            data['logo'] = resolved_logo
+            data['logo_url'] = resolved_logo
 
         if instance.cover_banner:
             data['banner'] = request.build_absolute_uri(instance.cover_banner.url) if request else instance.cover_banner.url
             data['banner_url'] = data['banner']
             data['cover_banner'] = data['banner']
-        elif instance.banner_url:
-            data['banner'] = instance.banner_url
-            data['banner_url'] = instance.banner_url
-            data['cover_banner'] = instance.banner_url
+        elif instance.banner_url or vendor_banner:
+            resolved_banner = instance.banner_url or vendor_banner
+            data['banner'] = resolved_banner
+            data['banner_url'] = resolved_banner
+            data['cover_banner'] = resolved_banner
 
         data['rating'] = avg_rating
         data['delivery_time_mins'] = '10-15 mins'

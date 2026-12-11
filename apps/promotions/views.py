@@ -11,7 +11,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from drf_spectacular.utils import extend_schema
 from apps.common.pagination import StandardResultsSetPagination
-from apps.common.permissions import IsSuperAdmin
+from apps.common.permissions import IsSuperAdmin, IsPlatformAdmin
 from .models import Coupon, MarketingPromotion, Advertisement, HeroBanner
 from .serializers import (
     CouponSerializer,
@@ -683,7 +683,7 @@ class AdminHeroBannerListCreateView(APIView):
     Admin GET & POST /api/admin/hero-banners/
     Supports listing all banners and uploading new hero banners via multipart or base64.
     """
-    permission_classes = [IsAuthenticated, IsSuperAdmin]
+    permission_classes = [IsAuthenticated, IsPlatformAdmin]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get(self, request):
@@ -724,7 +724,7 @@ class AdminHeroBannerDetailView(APIView):
     """
     Admin GET, PATCH, PUT, DELETE /api/admin/hero-banners/<int:pk>/
     """
-    permission_classes = [IsAuthenticated, IsSuperAdmin]
+    permission_classes = [IsAuthenticated, IsPlatformAdmin]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_object(self, pk):
@@ -785,7 +785,7 @@ class AdminHeroBannerReorderView(APIView):
     POST /api/admin/hero-banners/reorder/
     Supports { banner_id: int, direction: 'up' | 'down' } or { order_ids: [id1, id2, ...] }
     """
-    permission_classes = [IsAuthenticated, IsSuperAdmin]
+    permission_classes = [IsAuthenticated, IsPlatformAdmin]
 
     def post(self, request):
         banner_id = request.data.get('banner_id')
