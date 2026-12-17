@@ -44,7 +44,12 @@ class PublicCategoryListView(generics.ListCreateAPIView):
     ).prefetch_related(
         Prefetch(
             'subcategories',
-            queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name')
+            queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name').prefetch_related(
+                Prefetch(
+                    'subcategories',
+                    queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name'),
+                )
+            )
         )
     ).order_by('ordering', 'name')
     permission_classes = [CanManageCategories]
@@ -52,15 +57,27 @@ class PublicCategoryListView(generics.ListCreateAPIView):
     pagination_class = None
 
     def get_queryset(self):
-        return Category.objects.filter(
+        qs = Category.objects.filter(
             is_active=True,
             parent__isnull=True
         ).prefetch_related(
             Prefetch(
                 'subcategories',
-                queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name')
+                queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name').prefetch_related(
+                    Prefetch(
+                        'subcategories',
+                        queryset=Category.objects.filter(is_active=True).order_by('ordering', 'name'),
+                    )
+                )
             )
-        ).order_by('ordering', 'name').distinct()
+        )
+        group_param = (self.request.query_params.get('group') or '').strip().lower()
+        edible_param = (self.request.query_params.get('is_edible') or '').strip().lower()
+        if group_param == 'fresh_food' or edible_param == 'true':
+            qs = qs.filter(Q(is_edible=True) | Q(category_group='fresh_food'))
+        elif group_param == 'retail' or edible_param == 'false':
+            qs = qs.filter(is_edible=False).exclude(category_group='fresh_food')
+        return qs.order_by('-is_edible', 'ordering', 'name').distinct()
 
     def get_serializer_class(self):
         if self.request.method == 'POST':
@@ -94,8 +111,14 @@ class PublicCategoryListView(generics.ListCreateAPIView):
             c.item_count = c.product_count
             subcategories = getattr(c, '_prefetched_objects_cache', {}).get('subcategories', [])
             for sub in subcategories:
-                sub.product_count = cat_count_lookup.get(sub.id, 0)
-                sub.item_count = sub.product_count
+                grandchildren = getattr(sub, '_prefetched_objects_cache', {}).get('subcategories', [])
+                sub_total = cat_count_lookup.get(sub.id, 0)
+                for gc in grandchildren:
+                    gc.product_count = cat_count_lookup.get(gc.id, 0)
+                    gc.item_count = gc.product_count
+                    sub_total += gc.product_count
+                sub.product_count = sub_total
+                sub.item_count = sub_total
 
         serializer = self.get_serializer(categories, many=True, context={'request': request})
         return Response(serializer.data)
@@ -195,13 +218,24 @@ class PublicCategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 
 class PublicBrandListView(generics.ListAPIView):
-    """List all active brands."""
-    queryset = Brand.objects.filter(is_active=True)
+    """List all active brands with live approved product counts."""
     serializer_class = BrandSerializer
     permission_classes = [AllowAny]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['name']
-    ordering_fields = ['name']
+    ordering_fields = ['name', 'product_count']
+
+    def get_queryset(self):
+        return Brand.objects.filter(is_active=True).annotate(
+            product_count=Count(
+                'products',
+                filter=Q(
+                    products__is_deleted=False,
+                    products__status=ProductStatus.APPROVED,
+                    products__store__is_active=True,
+                ),
+            )
+        ).order_by('-product_count', 'name')
 
     @extend_schema(summary="List Public Brands")
     def get(self, request, *args, **kwargs):
@@ -229,13 +263,44 @@ class PublicProductListView(generics.ListAPIView):
         )
 
         # Filter parameters
+        target_cat = None
+        is_edible_filter = False
         category_slug = self.request.query_params.get('category')
         if category_slug:
             target_cat = Category.objects.filter(slug=category_slug, is_active=True).first()
             if target_cat:
+                from apps.catalogue.models import is_edible_category
+                is_edible_filter = bool(target_cat.is_edible or is_edible_category(target_cat))
                 qs = qs.filter(category_id__in=target_cat.get_descendant_ids())
             else:
                 qs = qs.none()
+
+        group_param = (self.request.query_params.get('group') or '').strip().lower()
+        if group_param == 'fresh_food':
+            is_edible_filter = True
+            qs = qs.filter(
+                Q(category__is_edible=True)
+                | Q(category__category_group='fresh_food')
+                | Q(category__parent__is_edible=True)
+            )
+
+        is_organic_param = (self.request.query_params.get('is_organic') or '').strip().lower()
+        if is_organic_param == 'true':
+            qs = qs.filter(is_organic=True)
+
+        is_veg_param = (self.request.query_params.get('is_veg') or '').strip().lower()
+        if is_veg_param == 'true':
+            qs = qs.filter(is_veg=True)
+        elif is_veg_param == 'false':
+            qs = qs.filter(is_veg=False)
+
+        same_day_param = (self.request.query_params.get('same_day') or '').strip().lower()
+        if same_day_param == 'true':
+            qs = qs.filter(
+                Q(prep_or_harvest_note__gt='')
+                | Q(category__is_edible=True)
+                | Q(category__category_group='fresh_food')
+            )
 
         brand_slug = self.request.query_params.get('brand')
         if brand_slug:
@@ -283,16 +348,72 @@ class PublicProductListView(generics.ListAPIView):
             from django.db.models import F
             qs = qs.filter(variants__regular_price__gt=F('variants__selling_price'), variants__is_active=True)
 
-        ordering = self.request.query_params.get('ordering', '-created_at')
+        # Storefront target section filter (`?section=nearby|trending|new_arrivals|hot_deals`)
+        section_param = (self.request.query_params.get('section') or '').strip().lower()
+        if section_param:
+            from apps.inventory.models import InventoryItem
+            from django.db.models import F
+            in_stock_vars = InventoryItem.objects.filter(
+                quantity_on_hand__gt=F('quantity_reserved')
+            ).values_list('variant_id', flat=True)
+            qs = qs.filter(variants__id__in=in_stock_vars, variants__is_active=True)
+            if section_param == 'nearby':
+                qs = qs.filter(show_in_nearby=True)
+            elif section_param == 'trending':
+                qs = qs.filter(is_trending=True)
+            elif section_param in {'new_arrivals', 'fresh_arrivals'}:
+                qs = qs.filter(is_new_arrival=True)
+            elif section_param in {'hot_deals', 'top_deals'}:
+                qs = qs.filter(is_hot_deal=True)
+
+        # ETA / Fresh-radius filtering when customer lat/lng provided
+        from apps.common.distance import compute_road_distance_and_eta, order_queryset_by_coords, parse_request_coords
+        cust_lat, cust_lng = parse_request_coords(self.request)
+        under_eta_raw = (self.request.query_params.get('under_eta') or '').strip()
+        if under_eta_raw and cust_lat is not None and cust_lng is not None:
+            try:
+                max_eta = int(under_eta_raw)
+                eligible_ids = []
+                for pid, s_lat, s_lng in qs.distinct().values_list('id', 'store__latitude', 'store__longitude'):
+                    calc = compute_road_distance_and_eta(cust_lat, cust_lng, s_lat, s_lng)
+                    if calc and calc['estimated_minutes'] <= max_eta:
+                        eligible_ids.append(pid)
+                qs = qs.filter(id__in=eligible_ids)
+            except (TypeError, ValueError):
+                pass
+
+        ordering = self.request.query_params.get('ordering', '')
         if ordering == 'price_asc':
             qs = qs.order_by('variants__selling_price')
         elif ordering == 'price_desc':
             qs = qs.order_by('-variants__selling_price')
         elif ordering == 'name':
             qs = qs.order_by('name')
-        elif ordering == 'popularity':
+        elif ordering == 'popularity' or (not ordering and section_param == 'trending'):
             from django.db.models import Count
             qs = qs.annotate(order_count=Count('variants__order_items')).order_by('-order_count', '-created_at')
+        elif section_param in {'hot_deals', 'top_deals'} and not ordering:
+            from django.db.models import F, Max, FloatField, ExpressionWrapper
+            from django.db.models.functions import NullIf
+            qs = qs.annotate(
+                max_disc_pct=Max(
+                    ExpressionWrapper(
+                        (F('variants__regular_price') - F('variants__selling_price')) * 100.0 / NullIf(F('variants__regular_price'), 0),
+                        output_field=FloatField(),
+                    )
+                )
+            ).order_by('-max_disc_pct', '-created_at')
+        elif ordering == 'nearest' or (not ordering and (section_param == 'nearby' or is_edible_filter)):
+            distinct_qs = qs.distinct()
+            if cust_lat is not None and cust_lng is not None:
+                coord_rows = [
+                    (pid, s_lat if s_lat is not None else v_lat, s_lng if s_lng is not None else v_lng)
+                    for pid, s_lat, s_lng, v_lat, v_lng in distinct_qs.values_list(
+                        'id', 'store__latitude', 'store__longitude', 'vendor__stores__latitude', 'vendor__stores__longitude'
+                    )
+                ]
+                return order_queryset_by_coords(distinct_qs, coord_rows, cust_lat, cust_lng)
+            return distinct_qs.order_by('-created_at')
         else:
             qs = qs.order_by('-created_at')
 
@@ -324,8 +445,13 @@ class PublicProductDetailView(generics.RetrieveAPIView):
             status=ProductStatus.APPROVED,
             store__is_active=True
         ).select_related('category', 'brand', 'vendor', 'store').prefetch_related(
-            'variants', 'variants__images', 'variants__inventory_records', 'images'
+            'variants', 'variants__images', 'variants__inventory_records', 'images', 'frames_360', 'categories'
         )
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx['include_recommendations'] = True
+        return ctx
 
     def get_object(self):
         lookup = self.kwargs.get(self.lookup_field)
@@ -416,6 +542,129 @@ class SimilarProductsView(generics.ListAPIView):
             qs = qs.filter(category=base_product.category).exclude(id=base_product.id)
 
         return qs.select_related('category', 'brand', 'vendor', 'store').prefetch_related('variants', 'images')[:6]
+
+
+class ProductCompareStoresView(APIView):
+    """
+    Compare identical or equivalent products carried across active approved partner stores.
+    Computes live price, stock availability, distancekm/ETA when lat/lng provided,
+    and flags is_best_price and is_nearest_store.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(summary="Compare Product Across Vendor Stores")
+    def get(self, request, slug):
+        qs = Product.objects.filter(
+            status=ProductStatus.APPROVED,
+            store__is_active=True,
+            vendor__status='APPROVED',
+            is_deleted=False,
+        ).select_related('category', 'brand', 'vendor', 'store').prefetch_related(
+            'variants', 'variants__inventory_records', 'images'
+        )
+
+        target = None
+        try:
+            uuid.UUID(str(slug))
+            target = qs.filter(id=slug).first()
+        except (ValueError, AttributeError):
+            pass
+        if not target:
+            target = qs.filter(slug=slug).first()
+        if not target:
+            return Response({'success': False, 'message': 'Product not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        group_key = (getattr(target, 'catalog_group_key', '') or '').strip()
+        if group_key:
+            match_q = Q(catalog_group_key=group_key) | Q(id=target.id)
+        else:
+            match_q = Q(name__iexact=(target.name or '').strip())
+            if target.brand_id:
+                match_q &= Q(brand_id=target.brand_id)
+            match_q |= Q(id=target.id)
+
+        candidates = list(qs.filter(match_q).distinct())
+        if not candidates:
+            candidates = [target]
+
+        from apps.common.distance import compute_road_distance_and_eta, parse_request_coords
+        from apps.inventory.models import InventoryItem
+        from django.db.models import Sum, F
+
+        cust_lat, cust_lng = parse_request_coords(request)
+
+        offers = []
+        for p in candidates:
+            active_vars = [v for v in p.variants.all() if v.is_active]
+            default_v = next((v for v in active_vars if v.is_default), active_vars[0] if active_vars else None)
+            price = float(default_v.selling_price) if default_v and default_v.selling_price else 0.0
+            original_price = float(default_v.regular_price) if default_v and default_v.regular_price else price
+
+            stock_val = InventoryItem.objects.filter(
+                variant__product=p
+            ).aggregate(avail=Sum(F('quantity_on_hand') - F('quantity_reserved')))['avail']
+            stock_qty = max(0, int(stock_val or 0))
+            in_stock = bool(stock_qty > 0 and default_v is not None)
+
+            st = p.store
+            vp = p.vendor
+            st_lat = float(st.latitude) if (st and st.latitude is not None) else (float(vp.latitude) if getattr(vp, 'latitude', None) is not None else None)
+            st_lng = float(st.longitude) if (st and st.longitude is not None) else (float(vp.longitude) if getattr(vp, 'longitude', None) is not None else None)
+
+            dist_info = compute_road_distance_and_eta(cust_lat, cust_lng, st_lat, st_lng)
+            distance_km = dist_info['distance_km'] if dist_info else None
+            estimated_minutes = dist_info['estimated_minutes'] if dist_info else None
+            delivery_time = dist_info['delivery_time'] if dist_info else None
+
+            offers.append({
+                'product_id': str(p.id),
+                'product_slug': p.slug,
+                'product_name': p.name,
+                'store_id': str(st.id) if st else '',
+                'store_name': (st.store_name or st.name) if st else (vp.business_name if vp else 'Local Store'),
+                'store_slug': st.slug if st else '',
+                'store_address': (st.address or st.area_ward or '') if st else '',
+                'store_latitude': st_lat,
+                'store_longitude': st_lng,
+                'vendor_name': vp.business_name if vp else '',
+                'vendor_slug': vp.slug if vp else '',
+                'default_variant_id': str(default_v.id) if default_v else None,
+                'price': price,
+                'original_price': original_price,
+                'discount_percentage': float(default_v.discount_percentage) if default_v else 0.0,
+                'stock_quantity': stock_qty,
+                'in_stock': in_stock,
+                'distance_km': distance_km,
+                'estimated_minutes': estimated_minutes,
+                'delivery_time': delivery_time,
+                'is_current_product': str(p.id) == str(target.id),
+                'is_best_price': False,
+                'is_nearest_store': False,
+            })
+
+        in_stock_offers = [o for o in offers if o['in_stock'] and o['price'] > 0]
+        price_pool = in_stock_offers or [o for o in offers if o['price'] > 0]
+        if price_pool:
+            min_price = min(o['price'] for o in price_pool)
+            for o in offers:
+                if o['price'] == min_price and o in price_pool:
+                    o['is_best_price'] = True
+
+        dist_pool = [o for o in (in_stock_offers or offers) if o['distance_km'] is not None]
+        if dist_pool:
+            min_dist = min(o['distance_km'] for o in dist_pool)
+            for o in offers:
+                if o['distance_km'] == min_dist and o in dist_pool:
+                    o['is_nearest_store'] = True
+
+        offers.sort(key=lambda o: (0 if o['in_stock'] else 1, o['price'], o['distance_km'] if o['distance_km'] is not None else 9999))
+
+        return Response({
+            'product_id': str(target.id),
+            'product_slug': target.slug,
+            'count': len(offers),
+            'offers': offers,
+        }, status=status.HTTP_200_OK)
 
 
 class ProductReviewsCombinedView(APIView):

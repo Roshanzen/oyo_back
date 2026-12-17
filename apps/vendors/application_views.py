@@ -1,9 +1,12 @@
 from django.db.models import Q, Count
 from rest_framework import status, permissions
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
 from drf_spectacular.utils import extend_schema
+from apps.common.media_views import extract_upload_buffer, save_uploaded_asset
 
 from apps.vendors.models import (
     SellerApplication,
@@ -72,10 +75,48 @@ class SellerApplicationApplyView(APIView):
                 'business_name': application.business_name,
                 'username': application.username,
                 'email': application.email,
-                'activated_mode': 'INSTANT_AFTER_APPROVAL' if (application.username and application.password_hash) else 'EMAIL_INVITATION',
+                'activated_mode': 'INSTANT_AFTER_APPROVAL' if ((application.username or application.email) and application.password_hash) else 'EMAIL_INVITATION',
                 'status': application.status,
                 'created_at': application.created_at,
             }
+        }, status=status.HTTP_201_CREATED)
+
+
+class SellerOnboardingDocumentUploadView(APIView):
+    """Public throttled upload endpoint for seller onboarding KYC documents (.pdf/.doc/.docx) and store logo images."""
+    permission_classes = [permissions.AllowAny]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    throttle_classes = [AnonRateThrottle]
+
+    @extend_schema(summary="Upload Seller Onboarding Document or Logo", responses={201: dict, 400: dict})
+    def post(self, request):
+        data = request.data or {}
+        entity_type = (data.get('entity_type') or 'seller_application').strip()
+        buffer, filename, _mime_type, extract_err = extract_upload_buffer(request)
+        if extract_err:
+            code, msg = extract_err
+            return Response({'success': False, 'error': {'code': code, 'message': msg}}, status=status.HTTP_400_BAD_REQUEST)
+
+        asset, save_err = save_uploaded_asset(
+            buffer=buffer,
+            filename=filename,
+            owner=request.user if getattr(request, 'user', None) and request.user.is_authenticated else None,
+            entity_type=entity_type,
+            allow_documents=True,
+        )
+        if save_err:
+            code, msg, http_status = save_err
+            return Response({'success': False, 'error': {'code': code, 'message': msg}}, status=http_status)
+
+        return Response({
+            'success': True,
+            'asset': {
+                'id': asset.id,
+                'url': asset.url,
+                'filename': asset.filename,
+                'mime_type': asset.mime_type,
+                'size_bytes': asset.size_bytes,
+            },
         }, status=status.HTTP_201_CREATED)
 
 

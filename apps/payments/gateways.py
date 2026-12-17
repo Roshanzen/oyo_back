@@ -80,20 +80,39 @@ class EsewaGateway(BasePaymentGateway):
 
         signature = callback_data.get('signature')
         txn_uuid = callback_data.get('transaction_uuid', payment.transaction_reference)
-        total_amount = callback_data.get('total_amount', f"{payment.amount:.2f}")
+        raw_total = callback_data.get('total_amount')
+        if raw_total is None or str(raw_total).strip() == '':
+            return {'is_valid': False, 'error': 'eSewa total_amount is missing.'}
+        total_amount = str(raw_total).strip()
 
         # Fail closed: signature must be present
         if not signature:
             return {'is_valid': False, 'error': 'eSewa signature is missing.'}
 
-        message = f"total_amount={total_amount},transaction_uuid={txn_uuid},product_code={self.merchant_code}"
+        # Verify transaction_uuid and merchant code match the payment record
+        if str(txn_uuid) != str(payment.transaction_reference):
+            return {'is_valid': False, 'error': 'eSewa transaction_uuid mismatch.'}
+        cb_product_code = callback_data.get('product_code')
+        if cb_product_code and str(cb_product_code) != str(self.merchant_code):
+            return {'is_valid': False, 'error': 'eSewa product_code mismatch.'}
+
+        # Build signed message dynamically from signed_field_names (eSewa ePay v2 callback spec)
+        signed_field_names = callback_data.get('signed_field_names')
+        if not signed_field_names:
+            return {'is_valid': False, 'error': 'eSewa signed_field_names is missing.'}
+        fields = [f.strip() for f in str(signed_field_names).split(',') if f.strip()]
+        if 'transaction_code' not in fields or 'transaction_uuid' not in fields or 'total_amount' not in fields:
+            return {'is_valid': False, 'error': 'eSewa callback missing required signed settlement fields.'}
+        message = ','.join(f"{name}={callback_data.get(name, '')}" for name in fields)
+
         expected_sig = self._generate_signature(message)
         if signature != expected_sig:
             return {'is_valid': False, 'error': 'eSewa HMAC-SHA256 signature verification failed.'}
 
         # Amount must match order total
         try:
-            if Decimal(str(total_amount)) != payment.amount:
+            normalized_amt = total_amount.replace(',', '')
+            if Decimal(normalized_amt) != payment.amount:
                 return {'is_valid': False, 'error': 'eSewa amount mismatch.'}
         except Exception:
             return {'is_valid': False, 'error': 'eSewa invalid amount.'}
@@ -117,18 +136,47 @@ class KhaltiGateway(BasePaymentGateway):
 
     def initiate(self, payment, return_url: str) -> dict:
         amount_paisa = int(payment.amount * 100)
-        return {
-            'provider': 'KHALTI',
-            'action_url': f"{self.base_url}initiate/",
-            'method': 'POST',
-            'payload': {
-                'return_url': return_url,
-                'website_url': return_url,
-                'amount': amount_paisa,
-                'purchase_order_id': payment.transaction_reference,
-                'purchase_order_name': f"Order {payment.order.order_number}",
-            }
+        website_url = return_url.split('/payment')[0] if '/payment' in return_url else return_url
+        req_payload = {
+            'return_url': return_url,
+            'website_url': website_url,
+            'amount': amount_paisa,
+            'purchase_order_id': payment.transaction_reference,
+            'purchase_order_name': f"Order {payment.order.order_number}",
         }
+        try:
+            resp = requests.post(
+                f"{self.base_url}initiate/",
+                json=req_payload,
+                headers={'Authorization': f"Key {self.secret_key}"},
+                timeout=15,
+            )
+            data = resp.json() if resp.content else {}
+            if resp.ok and data.get('payment_url') and data.get('pidx'):
+                return {
+                    'provider': 'KHALTI',
+                    'action_url': data['payment_url'],
+                    'payment_url': data['payment_url'],
+                    'pidx': data['pidx'],
+                    'method': 'REDIRECT',
+                    'payload': req_payload,
+                }
+            err_msg = data.get('detail') or data.get('error_key') or f"HTTP {resp.status_code}"
+            return {
+                'provider': 'KHALTI',
+                'action_url': None,
+                'method': 'REDIRECT',
+                'gateway_error': f"Khalti initiation failed: {err_msg}",
+                'payload': req_payload,
+            }
+        except Exception as exc:
+            return {
+                'provider': 'KHALTI',
+                'action_url': None,
+                'method': 'REDIRECT',
+                'gateway_error': f"Khalti gateway unreachable: {exc}",
+                'payload': req_payload,
+            }
 
     def verify(self, payment, callback_data: dict) -> dict:
         pidx = callback_data.get('pidx') or callback_data.get('transaction_id')

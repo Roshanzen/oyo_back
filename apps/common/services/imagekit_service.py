@@ -4,6 +4,7 @@ import time
 import uuid
 from typing import Optional, Dict, Any
 from urllib.parse import urlparse
+from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
 

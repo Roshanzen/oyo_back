@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db import models
 from django.utils import timezone
 from apps.common.models import BaseModel, SoftDeletableModel
+from apps.delivery.storage import private_delivery_storage
 from apps.customers.models import NepalProvince
 
 
@@ -200,7 +201,12 @@ class DeliveryAgent(BaseModel, SoftDeletableModel):
     email = models.EmailField(db_index=True)
     address = models.CharField(max_length=255, blank=True)
     district = models.CharField(max_length=100, blank=True, default='Kathmandu')
-    profile_photo = models.FileField(upload_to='protected_rider_docs/photos/', null=True, blank=True)
+    profile_photo = models.FileField(
+        upload_to='protected_rider_docs/photos/',
+        storage=private_delivery_storage,
+        null=True,
+        blank=True,
+    )
 
     vehicle_type = models.CharField(max_length=30, choices=VehicleType.choices, default=VehicleType.ELECTRIC_SCOOTER)
     vehicle_number = models.CharField(max_length=60)
@@ -296,7 +302,7 @@ class RiderDocument(BaseModel):
     )
     document_type = models.CharField(max_length=30, choices=RiderDocumentType.choices, db_index=True)
     document_number = models.CharField(max_length=100, blank=True)
-    file = models.FileField(upload_to='protected_rider_docs/kyc/')
+    file = models.FileField(upload_to='protected_rider_docs/kyc/', storage=private_delivery_storage)
     original_filename = models.CharField(max_length=255, blank=True)
     mime_type = models.CharField(max_length=120, blank=True)
     verification_status = models.CharField(
@@ -555,7 +561,12 @@ class DeliveryProof(BaseModel):
         related_name='proof'
     )
     verified_by_otp = models.BooleanField(default=False)
-    photo = models.FileField(upload_to='protected_delivery_proofs/', null=True, blank=True)
+    photo = models.FileField(
+        upload_to='protected_delivery_proofs/',
+        storage=private_delivery_storage,
+        null=True,
+        blank=True,
+    )
     recipient_name = models.CharField(max_length=150, blank=True)
     notes = models.TextField(blank=True)
     latitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)

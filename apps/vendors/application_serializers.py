@@ -13,6 +13,11 @@ class SellerApplicationCreateSerializer(serializers.ModelSerializer):
     username = serializers.CharField(required=False, allow_blank=True, max_length=64)
     password = serializers.CharField(required=False, allow_blank=True, write_only=True, min_length=6)
     confirm_password = serializers.CharField(required=False, allow_blank=True, write_only=True)
+    registration_doc_url = serializers.CharField(required=False, allow_blank=True, max_length=500)
+    pan_vat_doc_url = serializers.CharField(required=False, allow_blank=True, max_length=500)
+    logo_url = serializers.CharField(required=False, allow_blank=True, max_length=500)
+    latitude = serializers.DecimalField(max_digits=10, decimal_places=7, required=False, allow_null=True)
+    longitude = serializers.DecimalField(max_digits=10, decimal_places=7, required=False, allow_null=True)
 
     class Meta:
         model = SellerApplication
@@ -37,6 +42,8 @@ class SellerApplicationCreateSerializer(serializers.ModelSerializer):
             'ward_number',
             'complete_address',
             'postal_code',
+            'latitude',
+            'longitude',
             'registration_doc_url',
             'pan_vat_doc_url',
             'logo_url',
@@ -60,6 +67,16 @@ class SellerApplicationCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("You must confirm that submitted information is accurate and agree to seller terms.")
         return value
 
+    def validate_latitude(self, value):
+        if value is not None and (value < -90 or value > 90):
+            raise serializers.ValidationError('Latitude must be between -90 and 90.')
+        return value
+
+    def validate_longitude(self, value):
+        if value is not None and (value < -180 or value > 180):
+            raise serializers.ValidationError('Longitude must be between -180 and 180.')
+        return value
+
     def validate(self, attrs):
         username = (attrs.get('username') or '').strip().lower()
         email = (attrs.get('email') or '').strip().lower()
@@ -67,7 +84,7 @@ class SellerApplicationCreateSerializer(serializers.ModelSerializer):
         confirm_password = attrs.get('confirm_password') or ''
 
         if not username and not email:
-            raise serializers.ValidationError({'username': 'Please choose a store username (or provide an email address).'})
+            raise serializers.ValidationError({'email': 'A valid email address (or store username) is required.'})
 
         if username and not password:
             raise serializers.ValidationError({'password': 'A password (minimum 6 characters) is required for store login.'})
@@ -135,7 +152,7 @@ class SellerApplicationListSerializer(serializers.ModelSerializer):
         ]
 
     def get_has_credentials(self, obj):
-        return bool(obj.username and obj.password_hash)
+        return bool((obj.username or obj.email) and obj.password_hash)
 
 
 class SellerApplicationDetailSerializer(serializers.ModelSerializer):
@@ -151,7 +168,7 @@ class SellerApplicationDetailSerializer(serializers.ModelSerializer):
         return obj.reviewed_by.email if obj.reviewed_by else None
 
     def get_has_credentials(self, obj):
-        return bool(obj.username and obj.password_hash)
+        return bool((obj.username or obj.email) and obj.password_hash)
 
 
 class AdminApplicationStatusUpdateSerializer(serializers.Serializer):

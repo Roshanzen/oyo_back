@@ -10,6 +10,7 @@ from apps.catalogue.models import (
     Product,
     ProductVariant,
     ProductImage,
+    Product360Frame,
     ProductStatus,
     ProductModerationLog,
     is_edible_category,
@@ -24,13 +25,19 @@ class SubCategorySerializer(serializers.ModelSerializer):
     imageUrl = serializers.SerializerMethodField()
     item_count = serializers.SerializerMethodField()
     product_count = serializers.SerializerMethodField()
+    is_edible = serializers.SerializerMethodField()
+    subcategories = serializers.SerializerMethodField()
 
     class Meta:
         model = Category
         fields = [
             'id', 'parent_id', 'parent', 'name', 'slug', 'description', 'icon_url',
-            'image_url', 'image', 'imageUrl', 'ordering', 'is_active', 'item_count', 'product_count'
+            'image_url', 'image', 'imageUrl', 'is_edible', 'category_group',
+            'ordering', 'is_active', 'item_count', 'product_count', 'subcategories'
         ]
+
+    def get_is_edible(self, obj):
+        return bool(getattr(obj, 'is_edible', False) or is_edible_category(obj))
 
     def get_image_url(self, obj):
         url = None
@@ -79,6 +86,21 @@ class SubCategorySerializer(serializers.ModelSerializer):
     def get_item_count(self, obj):
         return self.get_product_count(obj)
 
+    def get_subcategories(self, obj):
+        depth = int(self.context.get('_depth', 0))
+        if depth >= 3:
+            return []
+        prefetched = getattr(obj, '_prefetched_objects_cache', {}).get('subcategories')
+        children = (
+            list(prefetched)
+            if prefetched is not None
+            else list(obj.subcategories.filter(is_active=True, is_deleted=False).order_by('ordering', 'name'))
+        )
+        if not children:
+            return []
+        next_ctx = {**self.context, '_depth': depth + 1}
+        return SubCategorySerializer(children, many=True, context=next_ctx).data
+
 
 class CategoryCreateSerializer(serializers.ModelSerializer):
     parent_id = serializers.CharField(required=False, allow_null=True, allow_blank=True)
@@ -88,12 +110,15 @@ class CategoryCreateSerializer(serializers.ModelSerializer):
         model = Category
         fields = [
             'id', 'parent_id', 'name', 'slug', 'description',
-            'icon_url', 'image', 'image_url', 'clear_image', 'ordering', 'is_active'
+            'icon_url', 'image', 'image_url', 'clear_image', 'is_edible', 'category_group',
+            'ordering', 'is_active'
         ]
         read_only_fields = ['id']
         extra_kwargs = {
             'slug': {'required': False, 'allow_blank': True},
             'is_active': {'required': False, 'default': True},
+            'is_edible': {'required': False, 'default': False},
+            'category_group': {'required': False, 'default': 'retail'},
             'ordering': {'required': False, 'default': 0},
             'description': {'required': False, 'allow_blank': True},
             'icon_url': {'required': False, 'allow_blank': True},
@@ -231,14 +256,19 @@ class CategoryTreeSerializer(serializers.ModelSerializer):
     imageUrl = serializers.SerializerMethodField()
     item_count = serializers.SerializerMethodField()
     product_count = serializers.SerializerMethodField()
+    is_edible = serializers.SerializerMethodField()
     accent = serializers.SerializerMethodField()
 
     class Meta:
         model = Category
         fields = [
             'id', 'parent_id', 'parent', 'name', 'slug', 'description', 'icon_url', 'icon',
-            'image_url', 'image', 'imageUrl', 'is_active', 'ordering', 'item_count', 'product_count', 'accent', 'subcategories', 'breadcrumbs'
+            'image_url', 'image', 'imageUrl', 'is_edible', 'category_group',
+            'is_active', 'ordering', 'item_count', 'product_count', 'accent', 'subcategories', 'breadcrumbs'
         ]
+
+    def get_is_edible(self, obj):
+        return bool(getattr(obj, 'is_edible', False) or is_edible_category(obj))
 
     def get_image_url(self, obj):
         url = None
@@ -322,6 +352,21 @@ class CategoryTreeSerializer(serializers.ModelSerializer):
     def get_item_count(self, obj):
         return self.get_product_count(obj)
 
+    def get_subcategories(self, obj):
+        depth = int(self.context.get('_depth', 0))
+        if depth >= 3:
+            return []
+        prefetched = getattr(obj, '_prefetched_objects_cache', {}).get('subcategories')
+        children = (
+            list(prefetched)
+            if prefetched is not None
+            else list(obj.subcategories.filter(is_active=True, is_deleted=False).order_by('ordering', 'name'))
+        )
+        if not children:
+            return []
+        next_ctx = {**self.context, '_depth': depth + 1}
+        return SubCategorySerializer(children, many=True, context=next_ctx).data
+
     def get_accent(self, obj):
         accents = ['#059669', '#16A34A', '#0D9488', '#EA580C', '#2563EB', '#7C3AED', '#DB2777']
         return accents[abs(hash(str(obj.slug))) % len(accents)]
@@ -332,10 +377,22 @@ CategorySerializer = CategoryTreeSerializer
 
 
 class BrandSerializer(serializers.ModelSerializer):
+    product_count = serializers.SerializerMethodField()
+
     class Meta:
         model = Brand
-        fields = ['id', 'name', 'slug', 'logo_url', 'website', 'is_active']
+        fields = ['id', 'name', 'slug', 'logo_url', 'website', 'is_active', 'product_count']
         read_only_fields = ['id', 'slug']
+
+    def get_product_count(self, obj):
+        if hasattr(obj, 'product_count') and obj.product_count is not None:
+            return int(obj.product_count)
+        return Product.objects.filter(
+            brand_id=obj.id,
+            is_deleted=False,
+            status=ProductStatus.APPROVED,
+            store__is_active=True,
+        ).count()
 
 
 class ProductImageSerializer(serializers.ModelSerializer):
@@ -343,6 +400,24 @@ class ProductImageSerializer(serializers.ModelSerializer):
         model = ProductImage
         fields = ['id', 'variant', 'image_url', 'alt_text', 'is_primary', 'ordering']
         read_only_fields = ['id']
+
+
+class Product360FrameSerializer(serializers.ModelSerializer):
+    image_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Product360Frame
+        fields = ['id', 'image_url', 'frame_order']
+        read_only_fields = ['id']
+
+    def get_image_url(self, obj):
+        if getattr(obj, 'image', None):
+            try:
+                if obj.image and obj.image.url:
+                    return obj.image.url
+            except Exception:
+                pass
+        return getattr(obj, 'image_url', '') or ''
 
 
 class ProductVariantSerializer(serializers.ModelSerializer):
@@ -444,9 +519,37 @@ class ProductVariantSerializer(serializers.ModelSerializer):
         ).exists()
 
 
+def _resolve_product_store_coords(obj):
+    store = getattr(obj, 'store', None)
+    vendor = getattr(obj, 'vendor', None)
+    if store and store.latitude is not None and store.longitude is not None:
+        return float(store.latitude), float(store.longitude)
+    if vendor:
+        alt_store = vendor.stores.filter(latitude__isnull=False, longitude__isnull=False).first()
+        if alt_store:
+            return float(alt_store.latitude), float(alt_store.longitude)
+    return None, None
+
+
+def _attach_product_distance(ret, instance, request):
+    from apps.common.distance import compute_road_distance_and_eta, parse_request_coords
+
+    cust_lat, cust_lng = parse_request_coords(request)
+    st_lat, st_lng = _resolve_product_store_coords(instance)
+    ret['store_latitude'] = st_lat
+    ret['store_longitude'] = st_lng
+    dist_info = compute_road_distance_and_eta(cust_lat, cust_lng, st_lat, st_lng)
+    ret['distance_km'] = dist_info['distance_km'] if dist_info else None
+    ret['estimated_minutes'] = dist_info['estimated_minutes'] if dist_info else None
+    ret['delivery_time'] = dist_info['delivery_time'] if dist_info else None
+    if isinstance(ret.get('vendor'), dict):
+        ret['vendor']['delivery_time_mins'] = dist_info['delivery_time'] if dist_info else None
+
+
 class ProductListSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source='category.name', read_only=True)
     category_slug = serializers.CharField(source='category.slug', read_only=True)
+    is_edible = serializers.SerializerMethodField()
     brand_name = serializers.CharField(source='brand.name', read_only=True, default=None)
     brand_slug = serializers.CharField(source='brand.slug', read_only=True, default=None)
     vendor_name = serializers.CharField(source='vendor.business_name', read_only=True)
@@ -469,13 +572,17 @@ class ProductListSerializer(serializers.ModelSerializer):
     class Meta:
         model = Product
         fields = [
-            'id', 'name', 'slug', 'base_sku', 'short_description', 'unit', 'is_organic', 'sections',
+            'id', 'name', 'slug', 'base_sku', 'short_description', 'unit', 'unit_label',
+            'origin', 'catalog_group_key', 'is_organic', 'is_veg', 'prep_or_harvest_note',
+            'is_edible', 'sections', 'status',
             'category_name', 'category_slug', 'brand_name', 'brand_slug',
             'vendor_name', 'vendor_slug', 'store_name', 'store_slug', 'store_address',
             'store_latitude', 'store_longitude',
             'primary_image', 'price_range', 'selling_price',
             'regular_price', 'discount_percentage', 'default_variant_id',
-            'is_in_stock', 'stock_quantity', 'is_featured', 'created_at'
+            'is_in_stock', 'stock_quantity',
+            'show_in_nearby', 'is_trending', 'is_featured',
+            'is_best_selling', 'is_new_arrival', 'is_hot_deal', 'created_at'
         ]
 
     def to_representation(self, instance):
@@ -511,11 +618,12 @@ class ProductListSerializer(serializers.ModelSerializer):
             'name': (store.store_name or store.name) if store and (store.store_name or store.name) else vendor_name,
             'phone': vendor_phone,
             'rating': 4.8,
-            'delivery_time_mins': '10-15 mins',
+            'delivery_time_mins': None,
             'verified': bool(instance.vendor and instance.vendor.status == 'APPROVED'),
             'is_online': bool(store.is_active) if store else bool(instance.vendor and instance.vendor.status == 'APPROVED'),
             'max_local_delivery_km': float(getattr(store, 'max_local_delivery_km', 15.0) or 15.0),
         }
+        _attach_product_distance(ret, instance, self.context.get('request'))
         # Prices
         sel_price = ret.get('selling_price') or '0.00'
         reg_price = ret.get('regular_price') or sel_price
@@ -535,17 +643,32 @@ class ProductListSerializer(serializers.ModelSerializer):
         ret['rating'] = 4.8
         ret['reviews_count'] = 16
         ret['unit'] = getattr(instance, 'unit', None) or ''
+        ret['unit_label'] = getattr(instance, 'unit_label', None) or ''
         ret['order_count'] = int(getattr(instance, 'order_count', 0) or 0)
-        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and is_edible_category(getattr(instance, 'category', None)))
+        ret['is_edible'] = bool(is_edible_category(getattr(instance, 'category', None)))
+        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and ret['is_edible'])
+        ret['is_veg'] = getattr(instance, 'is_veg', None)
+        ret['prep_or_harvest_note'] = getattr(instance, 'prep_or_harvest_note', '') or ''
         ret['description'] = instance.short_description or getattr(instance, 'description', '') or ''
-        # Sections for homepage carousels
+        # Sections & explicit storefront placement flags
+        from apps.catalogue.placement import build_sections_from_flags, extract_canonical_sections
+        ret['show_in_nearby'] = bool(getattr(instance, 'show_in_nearby', True))
+        ret['is_trending'] = bool(getattr(instance, 'is_trending', False))
+        ret['is_new_arrival'] = bool(getattr(instance, 'is_new_arrival', True))
+        ret['is_hot_deal'] = bool(getattr(instance, 'is_hot_deal', False))
+        ret['storefront_sections'] = extract_canonical_sections(instance)
         sec = list(getattr(instance, 'sections', None) or [])
         if not sec:
-            if instance.is_featured:
-                sec.extend(['best_sellers', 'trending'])
-            if (ret.get('discount_percentage') or 0) > 10:
+            sec = build_sections_from_flags(
+                show_in_nearby=ret['show_in_nearby'],
+                is_trending=ret['is_trending'],
+                is_new_arrival=ret['is_new_arrival'],
+                is_hot_deal=ret['is_hot_deal'],
+            )
+            if instance.is_featured and 'best_sellers' not in sec:
+                sec.append('best_sellers')
+            if (ret.get('discount_percentage') or 0) > 10 and 'top_deals' not in sec:
                 sec.append('top_deals')
-            sec.append('fresh_arrivals')
         ret['sections'] = sec
 
         # Variants, Colors and Sizes for vendor and catalog lists
@@ -589,6 +712,10 @@ class ProductListSerializer(serializers.ModelSerializer):
         return ret
 
     @extend_schema_field(serializers.BooleanField())
+    def get_is_edible(self, obj):
+        return bool(is_edible_category(getattr(obj, 'category', None)))
+
+    @extend_schema_field(serializers.BooleanField())
     def get_is_in_stock(self, obj):
         from apps.inventory.models import InventoryItem
         from django.db.models import F
@@ -596,6 +723,10 @@ class ProductListSerializer(serializers.ModelSerializer):
             variant__product=obj,
             quantity_on_hand__gt=F('quantity_reserved')
         ).exists()
+
+    @extend_schema_field(serializers.BooleanField())
+    def get_is_edible(self, obj):
+        return bool(is_edible_category(getattr(obj, 'category', None)))
 
     @extend_schema_field(serializers.IntegerField())
     def get_stock_quantity(self, obj):
@@ -608,23 +739,13 @@ class ProductListSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(serializers.FloatField(allow_null=True))
     def get_store_latitude(self, obj):
-        if obj.store and obj.store.latitude:
-            return float(obj.store.latitude)
-        name_lower = (obj.store.name if obj.store else '').lower()
-        addr_lower = (obj.store.address if obj.store else '').lower()
-        if 'craft' in name_lower or 'patan' in addr_lower or 'lalitpur' in addr_lower:
-            return 27.6738
-        return 27.7033
+        lat, _ = _resolve_product_store_coords(obj)
+        return lat
 
     @extend_schema_field(serializers.FloatField(allow_null=True))
     def get_store_longitude(self, obj):
-        if obj.store and obj.store.longitude:
-            return float(obj.store.longitude)
-        name_lower = (obj.store.name if obj.store else '').lower()
-        addr_lower = (obj.store.address if obj.store else '').lower()
-        if 'craft' in name_lower or 'patan' in addr_lower or 'lalitpur' in addr_lower:
-            return 85.3253
-        return 85.3120
+        _, lng = _resolve_product_store_coords(obj)
+        return lng
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_primary_image(self, obj):
@@ -690,6 +811,8 @@ class ProductDetailSerializer(serializers.ModelSerializer):
     store_longitude = serializers.SerializerMethodField()
     variants = ProductVariantSerializer(many=True, read_only=True)
     images = ProductImageSerializer(many=True, read_only=True)
+    frames_360 = Product360FrameSerializer(many=True, read_only=True)
+    is_edible = serializers.SerializerMethodField()
     is_in_stock = serializers.SerializerMethodField()
     stock_quantity = serializers.SerializerMethodField()
 
@@ -697,11 +820,14 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         model = Product
         fields = [
             'id', 'name', 'slug', 'base_sku', 'short_description', 'description',
-            'unit', 'is_organic', 'sections',
+            'unit', 'unit_label', 'origin', 'catalog_group_key', 'meta_title', 'meta_description',
+            'video_url', 'is_organic', 'is_veg', 'prep_or_harvest_note', 'is_edible', 'sections',
             'status', 'category', 'brand', 'brand_slug', 'vendor_name', 'vendor_slug',
             'store_name', 'store_slug', 'store_address', 'store_latitude', 'store_longitude',
-            'tax_rate', 'is_featured', 'is_returnable', 'warranty_info',
-            'variants', 'images', 'is_in_stock', 'stock_quantity', 'created_at'
+            'tax_rate', 'show_in_nearby', 'is_trending', 'is_featured',
+            'is_best_selling', 'is_new_arrival', 'is_hot_deal',
+            'is_returnable', 'warranty_info',
+            'variants', 'images', 'frames_360', 'is_in_stock', 'stock_quantity', 'created_at'
         ]
         read_only_fields = ['id', 'slug', 'status', 'created_at']
 
@@ -738,11 +864,12 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             'name': (store.store_name or store.name) if store and (store.store_name or store.name) else vendor_name,
             'phone': vendor_phone,
             'rating': 4.8,
-            'delivery_time_mins': '10-15 mins',
+            'delivery_time_mins': None,
             'verified': bool(instance.vendor and instance.vendor.status == 'APPROVED'),
             'is_online': bool(store.is_active) if store else bool(instance.vendor and instance.vendor.status == 'APPROVED'),
             'max_local_delivery_km': float(getattr(store, 'max_local_delivery_km', 15.0) or 15.0),
         }
+        _attach_product_distance(ret, instance, self.context.get('request'))
         # Prices from variants
         active_variants = [v for v in instance.variants.all() if v.is_active]
         default_v = next((v for v in active_variants if v.is_default), active_variants[0] if active_variants else None)
@@ -771,10 +898,72 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         ret['rating'] = 4.8
         ret['reviews_count'] = 16
         ret['unit'] = getattr(instance, 'unit', None) or ''
+        ret['unit_label'] = getattr(instance, 'unit_label', None) or ''
         ret['order_count'] = int(getattr(instance, 'order_count', 0) or 0)
-        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and is_edible_category(getattr(instance, 'category', None)))
+        ret['is_edible'] = bool(is_edible_category(getattr(instance, 'category', None)))
+        ret['is_organic'] = bool(getattr(instance, 'is_organic', False) and ret['is_edible'])
+        ret['is_veg'] = getattr(instance, 'is_veg', None)
+        ret['prep_or_harvest_note'] = getattr(instance, 'prep_or_harvest_note', '') or ''
+        from apps.catalogue.placement import extract_canonical_sections
+        ret['show_in_nearby'] = bool(getattr(instance, 'show_in_nearby', True))
+        ret['is_trending'] = bool(getattr(instance, 'is_trending', False))
+        ret['is_new_arrival'] = bool(getattr(instance, 'is_new_arrival', True))
+        ret['is_hot_deal'] = bool(getattr(instance, 'is_hot_deal', False))
+        ret['storefront_sections'] = extract_canonical_sections(instance)
         ret['description'] = getattr(instance, 'description', '') or instance.short_description or ''
-        ret['origin'] = 'Kathmandu Valley'
+        ret['origin'] = getattr(instance, 'origin', '') or 'Kathmandu Valley'
+
+        resolved_video = ''
+        if getattr(instance, 'video', None):
+            try:
+                if instance.video and instance.video.url:
+                    resolved_video = instance.video.url
+            except Exception:
+                pass
+        if not resolved_video:
+            resolved_video = getattr(instance, 'video_url', '') or ''
+        ret['video_url'] = resolved_video
+        ret['specifications'] = {
+            'sku': instance.base_sku,
+            'brand': instance.brand.name if instance.brand else (ret.get('vendor_name') or 'OyoPasal Partner'),
+            'category': instance.category.name if instance.category else 'General',
+            'unit': ret['unit'] or 'Standard Pack',
+            'origin': ret['origin'],
+            'returnable': bool(getattr(instance, 'is_returnable', True)),
+            'warranty': getattr(instance, 'warranty_info', '') or 'Merchant Quality Guarantee',
+        }
+
+        if self.context.get('include_recommendations'):
+            base_qs = Product.objects.filter(
+                status=ProductStatus.APPROVED,
+                store__is_active=True,
+                vendor__status='APPROVED',
+                is_deleted=False,
+            ).exclude(id=instance.id).select_related('category', 'brand', 'vendor', 'store').prefetch_related(
+                'variants', 'variants__images', 'variants__inventory_records', 'images'
+            )
+
+            # 1. Frequently Bought Together: co-items from same store / category
+            fbt_qs = list(base_qs.filter(store_id=instance.store_id)[:4])
+            if len(fbt_qs) < 3 and instance.category_id:
+                extra = [p for p in base_qs.filter(category_id=instance.category_id)[:4] if p not in fbt_qs]
+                fbt_qs.extend(extra[: max(0, 4 - len(fbt_qs))])
+            ret['frequently_bought_together'] = ProductListSerializer(fbt_qs, many=True, context=self.context).data
+
+            # 2. Similar Items: same category or parent category
+            sim_qs = list(base_qs.filter(category_id=instance.category_id)[:6]) if instance.category_id else []
+            if len(sim_qs) < 4 and instance.category and instance.category.parent_id:
+                parent_ids = instance.category.parent.get_descendant_ids()
+                extra_sim = [p for p in base_qs.filter(category_id__in=parent_ids)[:6] if p not in sim_qs]
+                sim_qs.extend(extra_sim[: max(0, 6 - len(sim_qs))])
+            ret['similar_items'] = ProductListSerializer(sim_qs, many=True, context=self.context).data
+
+            # 3. You might also like: cross-category featured / complementary picks
+            used_ids = {instance.id} | {p.id for p in fbt_qs} | {p.id for p in sim_qs}
+            like_qs = list(base_qs.exclude(id__in=used_ids).order_by('-is_featured', '-created_at')[:6])
+            if not like_qs:
+                like_qs = list(base_qs.order_by('-is_featured', '-created_at')[:6])
+            ret['you_might_also_like'] = ProductListSerializer(like_qs, many=True, context=self.context).data
 
         # Enriched Variants & Helpers
         active_variants = [v for v in instance.variants.all() if v.is_active]
@@ -811,6 +1000,10 @@ class ProductDetailSerializer(serializers.ModelSerializer):
         return ret
 
     @extend_schema_field(serializers.BooleanField())
+    def get_is_edible(self, obj):
+        return bool(is_edible_category(getattr(obj, 'category', None)))
+
+    @extend_schema_field(serializers.BooleanField())
     def get_is_in_stock(self, obj):
         from apps.inventory.models import InventoryItem
         from django.db.models import F
@@ -818,6 +1011,10 @@ class ProductDetailSerializer(serializers.ModelSerializer):
             variant__product=obj,
             quantity_on_hand__gt=F('quantity_reserved')
         ).exists()
+
+    @extend_schema_field(serializers.BooleanField())
+    def get_is_edible(self, obj):
+        return bool(is_edible_category(getattr(obj, 'category', None)))
 
     @extend_schema_field(serializers.IntegerField())
     def get_stock_quantity(self, obj):
@@ -830,23 +1027,13 @@ class ProductDetailSerializer(serializers.ModelSerializer):
 
     @extend_schema_field(serializers.FloatField(allow_null=True))
     def get_store_latitude(self, obj):
-        if obj.store and obj.store.latitude:
-            return float(obj.store.latitude)
-        name_lower = (obj.store.name if obj.store else '').lower()
-        addr_lower = (obj.store.address if obj.store else '').lower()
-        if 'craft' in name_lower or 'patan' in addr_lower or 'lalitpur' in addr_lower:
-            return 27.6738
-        return 27.7033
+        lat, _ = _resolve_product_store_coords(obj)
+        return lat
 
     @extend_schema_field(serializers.FloatField(allow_null=True))
     def get_store_longitude(self, obj):
-        if obj.store and obj.store.longitude:
-            return float(obj.store.longitude)
-        name_lower = (obj.store.name if obj.store else '').lower()
-        addr_lower = (obj.store.address if obj.store else '').lower()
-        if 'craft' in name_lower or 'patan' in addr_lower or 'lalitpur' in addr_lower:
-            return 85.3253
-        return 85.3120
+        _, lng = _resolve_product_store_coords(obj)
+        return lng
 
 
 class ProductCreateUpdateSerializer(serializers.ModelSerializer):
@@ -867,7 +1054,11 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'slug', 'store', 'category', 'brand', 'name', 'base_sku',
             'short_description', 'description', 'tax_rate', 'status',
-            'unit', 'is_organic', 'is_returnable', 'warranty_info', 'is_featured', 'variants', 'images'
+            'unit', 'unit_label', 'is_organic', 'is_veg', 'prep_or_harvest_note',
+            'is_returnable', 'warranty_info',
+            'show_in_nearby', 'is_trending', 'is_featured',
+            'is_best_selling', 'is_new_arrival', 'is_hot_deal',
+            'sections', 'variants', 'images'
         ]
         read_only_fields = ['id', 'slug']
 
@@ -1015,9 +1206,29 @@ class ProductCreateUpdateSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        from apps.catalogue.placement import resolve_placement_flags, has_valid_hot_deal_discount
+
         category = attrs.get('category') or getattr(self.instance, 'category', None)
         if not is_edible_category(category):
             attrs['is_organic'] = False
+            attrs['is_veg'] = None
+
+        placement = resolve_placement_flags(dict(self.initial_data), instance=self.instance)
+        attrs['show_in_nearby'] = placement['show_in_nearby']
+        attrs['is_trending'] = placement['is_trending']
+        attrs['is_new_arrival'] = placement['is_new_arrival']
+        attrs['is_hot_deal'] = placement['is_hot_deal']
+        attrs['sections'] = placement['sections']
+        attrs['is_featured'] = placement['is_featured']
+
+        if attrs['is_hot_deal']:
+            ok, err_msg = has_valid_hot_deal_discount(
+                variants=attrs.get('variants'),
+                instance=self.instance,
+            )
+            if not ok:
+                raise serializers.ValidationError({'is_hot_deal': err_msg})
+
         return attrs
 
     def create(self, validated_data):

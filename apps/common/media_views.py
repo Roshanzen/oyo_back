@@ -7,8 +7,8 @@ from pathlib import Path
 from django.conf import settings
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from rest_framework import status, permissions
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
 from drf_spectacular.utils import extend_schema
 
@@ -18,6 +18,16 @@ ALLOWED_MEDIA_ROLES = {
     'SUPER_ADMIN', 'ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'FINANCE_ADMIN',
     'VENDOR', 'VENDOR_OWNER', 'VENDOR_STAFF', 'SUPPLIER_OWNER', 'SUPPLIER_STAFF'
 }
+
+DOCUMENT_ENTITY_TYPES = {
+    'vendor_document',
+    'seller_application',
+    'chat_attachment',
+    'document',
+}
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
 
 def detect_image_type(buffer: bytes) -> str | None:
     """Validate image magic bytes. Returns detected extension or None."""
@@ -33,12 +43,136 @@ def detect_image_type(buffer: bytes) -> str | None:
         return 'webp'
     return None
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+
+def detect_document_type(buffer: bytes, filename: str = '') -> tuple[str, str] | tuple[None, None]:
+    """Validate PDF, DOC, and DOCX magic bytes paired with expected extension."""
+    ext = Path(filename or '').suffix.lower().lstrip('.')
+    if len(buffer) < 4:
+        return None, None
+    if buffer.startswith(b'%PDF-') and ext in ('pdf', ''):
+        return 'pdf', 'application/pdf'
+    if buffer.startswith(b'PK\x03\x04') and ext == 'docx':
+        return 'docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    if buffer.startswith(b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1') and ext == 'doc':
+        return 'doc', 'application/msword'
+    return None, None
+
+
+def extract_upload_buffer(request):
+    """Extract bytes, filename, and mime_type from multipart FILES, data_url, or raw base64."""
+    data = request.data or {}
+    data_url = data.get('data_url', '')
+    raw_b64 = data.get('base64', '')
+    filename = data.get('filename') or 'upload.png'
+    mime_type = (data.get('mime_type') or '').lower().strip()
+    buffer = None
+
+    if 'file' in request.FILES:
+        uploaded_file = request.FILES['file']
+        filename = uploaded_file.name
+        mime_type = (uploaded_file.content_type or '').lower()
+        buffer = uploaded_file.read()
+    elif 'image' in request.FILES:
+        uploaded_file = request.FILES['image']
+        filename = uploaded_file.name
+        mime_type = (uploaded_file.content_type or '').lower()
+        buffer = uploaded_file.read()
+    elif data_url and str(data_url).startswith('data:'):
+        match = re.match(r'^data:([^;]+);base64,(.+)$', str(data_url).strip(), re.DOTALL)
+        if not match:
+            return None, filename, mime_type, ('INVALID_IMAGE_DATA', 'Invalid data_url encoding.')
+        mime_type = match.group(1).lower().strip()
+        try:
+            buffer = base64.b64decode(match.group(2))
+        except Exception:
+            return None, filename, mime_type, ('INVALID_BASE64', 'Failed to decode base64 upload data.')
+    elif raw_b64:
+        try:
+            buffer = base64.b64decode(raw_b64)
+        except Exception:
+            return None, filename, mime_type, ('INVALID_BASE64', 'Failed to decode base64 upload data.')
+
+    return buffer, filename, mime_type, None
+
+
+def save_uploaded_asset(
+    *,
+    buffer: bytes,
+    filename: str,
+    owner=None,
+    entity_type: str = 'general',
+    entity_id: str | None = None,
+    allow_documents: bool = False,
+) -> tuple[MediaAsset | None, tuple[str, str, int] | None]:
+    """Validate and save an uploaded image or document into MEDIA_ROOT (cPanel-safe)."""
+    if not buffer:
+        return None, ('MISSING_IMAGE_DATA', 'Image payload (data_url, base64, or file) is required.', status.HTTP_400_BAD_REQUEST)
+    if len(buffer) > MAX_UPLOAD_BYTES:
+        return None, ('FILE_TOO_LARGE', 'File exceeds maximum 10 MB size limit.', status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+    is_document = False
+    detected_ext = detect_image_type(buffer)
+    if detected_ext:
+        mime_type = f"image/{'jpeg' if detected_ext == 'jpg' else detected_ext}"
+    elif allow_documents:
+        doc_ext, doc_mime = detect_document_type(buffer, filename)
+        if not doc_ext:
+            return None, (
+                'UNSUPPORTED_FILE_TYPE',
+                'Only valid JPEG, PNG, WebP, GIF images or PDF/DOC/DOCX documents are permitted.',
+                status.HTTP_400_BAD_REQUEST,
+            )
+        detected_ext = doc_ext
+        mime_type = doc_mime
+        is_document = True
+    else:
+        return None, (
+            'UNSUPPORTED_FILE_TYPE',
+            'Only valid JPEG, PNG, WebP, and GIF images are permitted.',
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    safe_stem = re.sub(r'[^a-zA-Z0-9_-]+', '-', Path(filename).stem).strip('-')[:32] or 'asset'
+    stored_name = f"{int(time.time())}_{uuid.uuid4().hex[:12]}_{safe_stem}.{detected_ext}"
+    subdir = 'documents' if is_document else 'uploads'
+
+    # Authoritative cPanel-safe storage inside MEDIA_ROOT
+    media_target_dir = Path(settings.MEDIA_ROOT) / subdir
+    media_target_dir.mkdir(parents=True, exist_ok=True)
+    disk_path = media_target_dir / stored_name
+    with open(disk_path, 'wb') as fh:
+        fh.write(buffer)
+
+    # Optional dev-workspace mirror only when parent /public already exists
+    if not is_document:
+        parent_public = Path(settings.BASE_DIR).parent / 'public'
+        if parent_public.is_dir():
+            try:
+                workspace_uploads_dir = parent_public / 'uploads'
+                workspace_uploads_dir.mkdir(parents=True, exist_ok=True)
+                with open(workspace_uploads_dir / stored_name, 'wb') as fh:
+                    fh.write(buffer)
+            except OSError:
+                pass
+
+    public_url = f"/media/documents/{stored_name}" if is_document else f"/uploads/{stored_name}"
+
+    asset = MediaAsset.objects.create(
+        owner=owner if (owner and getattr(owner, 'is_authenticated', False)) else None,
+        entity_type=entity_type or 'general',
+        entity_id=str(entity_id) if entity_id else None,
+        filename=filename,
+        mime_type=mime_type,
+        size_bytes=len(buffer),
+        url=public_url,
+        storage_path=str(disk_path),
+    )
+    return asset, None
 
 
 class MediaUploadView(APIView):
     """
-    Handles file/data_url image uploads from the admin/seller portals.
+    Handles file/data_url image (and authorized document) uploads from admin/seller portals.
     Supports data_url, base64 strings, or direct multipart form uploads.
     Restricted to authenticated sellers and administrators.
     """
@@ -47,7 +181,7 @@ class MediaUploadView(APIView):
 
     @extend_schema(
         summary="Upload Media Asset",
-        description="Uploads an image via base64, data_url, or multipart/form-data.",
+        description="Uploads an image (or PDF/DOC/DOCX document when upload_kind=document) via base64, data_url, or multipart/form-data.",
         responses={201: dict, 400: dict}
     )
     def post(self, request):
@@ -69,116 +203,30 @@ class MediaUploadView(APIView):
             }, status=status.HTTP_403_FORBIDDEN)
 
         data = request.data or {}
-        data_url = data.get('data_url', '')
-        raw_b64 = data.get('base64', '')
-        filename = data.get('filename') or 'upload.png'
-        mime_type = (data.get('mime_type') or '').lower().strip()
         entity_type = (data.get('entity_type') or 'general').strip()
         entity_id = data.get('entity_id')
-
-        buffer = None
-
-        # 1. Handle multipart file upload if sent
-        if 'file' in request.FILES:
-            uploaded_file = request.FILES['file']
-            filename = uploaded_file.name
-            mime_type = uploaded_file.content_type.lower()
-            buffer = uploaded_file.read()
-        elif 'image' in request.FILES:
-            uploaded_file = request.FILES['image']
-            filename = uploaded_file.name
-            mime_type = uploaded_file.content_type.lower()
-            buffer = uploaded_file.read()
-
-        # 2. Handle data_url
-        elif data_url and data_url.startswith('data:'):
-            match = re.match(r'^data:([^;]+);base64,(.+)$', data_url.strip(), re.DOTALL)
-            if not match:
-                return Response({
-                    'success': False,
-                    'error': {'code': 'INVALID_IMAGE_DATA', 'message': 'Invalid data_url encoding.'}
-                }, status=status.HTTP_400_BAD_REQUEST)
-            mime_type = match.group(1).lower().strip()
-            raw_b64 = match.group(2)
-            try:
-                buffer = base64.b64decode(raw_b64)
-            except Exception:
-                return Response({
-                    'success': False,
-                    'error': {'code': 'INVALID_BASE64', 'message': 'Failed to decode base64 image data.'}
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-        # 3. Handle raw base64
-        elif raw_b64:
-            try:
-                buffer = base64.b64decode(raw_b64)
-            except Exception:
-                return Response({
-                    'success': False,
-                    'error': {'code': 'INVALID_BASE64', 'message': 'Failed to decode base64 image data.'}
-                }, status=status.HTTP_400_BAD_REQUEST)
-
-        if not buffer:
-            return Response({
-                'success': False,
-                'error': {'code': 'MISSING_IMAGE_DATA', 'message': 'Image payload (data_url, base64, or file) is required.'}
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        if len(buffer) > MAX_UPLOAD_BYTES:
-            return Response({
-                'success': False,
-                'error': {'code': 'FILE_TOO_LARGE', 'message': 'Image exceeds maximum 10 MB size limit.'}
-            }, status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
-
-        # Strictly validate image content using magic bytes
-        detected_ext = detect_image_type(buffer)
-        if not detected_ext:
-            return Response({
-                'success': False,
-                'error': {
-                    'code': 'UNSUPPORTED_FILE_TYPE',
-                    'message': 'Only valid JPEG, PNG, WebP, and GIF images are permitted.'
-                }
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-        ext = detected_ext
-        mime_type = f"image/{'jpeg' if ext == 'jpg' else ext}"
-
-        # Safe filename stem to prevent path traversal or overwrite
-        safe_stem = re.sub(r'[^a-zA-Z0-9_-]+', '-', Path(filename).stem).strip('-')[:32] or 'asset'
-        stored_name = f"{int(time.time())}_{uuid.uuid4().hex[:12]}_{safe_stem}.{ext}"
-
-        # Write to public/uploads in root workspace
-        public_uploads_dir = Path(settings.BASE_DIR).parent / 'public' / 'uploads'
-        public_uploads_dir.mkdir(parents=True, exist_ok=True)
-        disk_path = public_uploads_dir / stored_name
-        with open(disk_path, 'wb') as f:
-            f.write(buffer)
-
-        # Also write to MEDIA_ROOT / 'uploads'
-        media_uploads_dir = Path(settings.MEDIA_ROOT) / 'uploads'
-        media_uploads_dir.mkdir(parents=True, exist_ok=True)
-        media_disk_path = media_uploads_dir / stored_name
-        try:
-            with open(media_disk_path, 'wb') as f:
-                f.write(buffer)
-        except Exception:
-            pass
-
-        public_url = f"/uploads/{stored_name}"
-
-        owner = request.user if getattr(request, 'user', None) and request.user.is_authenticated else None
-
-        asset = MediaAsset.objects.create(
-            owner=owner,
-            entity_type=entity_type or 'general',
-            entity_id=str(entity_id) if entity_id else None,
-            filename=filename,
-            mime_type=mime_type,
-            size_bytes=len(buffer),
-            url=public_url,
-            storage_path=str(disk_path)
+        upload_kind = str(data.get('upload_kind') or '').strip().lower()
+        allow_documents = (
+            upload_kind == 'document'
+            or entity_type.lower() in DOCUMENT_ENTITY_TYPES
         )
+
+        buffer, filename, _mime_type, extract_err = extract_upload_buffer(request)
+        if extract_err:
+            code, msg = extract_err
+            return Response({'success': False, 'error': {'code': code, 'message': msg}}, status=status.HTTP_400_BAD_REQUEST)
+
+        asset, save_err = save_uploaded_asset(
+            buffer=buffer,
+            filename=filename,
+            owner=request.user,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            allow_documents=allow_documents,
+        )
+        if save_err:
+            code, msg, http_status = save_err
+            return Response({'success': False, 'error': {'code': code, 'message': msg}}, status=http_status)
 
         return Response({
             'success': True,
@@ -262,8 +310,8 @@ class MediaAssetDetailView(APIView):
 
 def serve_upload_asset(request, path):
     """
-    Serve uploaded assets seamlessly across MEDIA_ROOT/uploads and workspace public/uploads
-    so historical or newly uploaded image URLs do not 404 across environments.
+    Serve uploaded assets seamlessly across MEDIA_ROOT/uploads, MEDIA_ROOT/documents,
+    and workspace fallback paths so URLs resolve in both local dev and standalone cPanel.
     """
     from pathlib import Path as _Path
     from django.http import Http404
@@ -272,6 +320,7 @@ def serve_upload_asset(request, path):
 
     candidate_roots = [
         _Path(settings.MEDIA_ROOT) / 'uploads',
+        _Path(settings.MEDIA_ROOT) / 'documents',
         _Path(settings.BASE_DIR).parent / 'front' / 'public' / 'uploads',
         _Path(settings.BASE_DIR).parent / 'public' / 'uploads',
     ]
@@ -283,3 +332,25 @@ def serve_upload_asset(request, path):
         if full_path.is_file():
             return serve(request, path, document_root=str(root))
     return serve(request, path, document_root=str(candidate_roots[0]))
+
+
+def serve_static_asset_fallback(request, path):
+    """Serve /assets/images/* or /src/assets/images/* cleanly without requiring workspace parent dirs."""
+    from pathlib import Path as _Path
+    from django.http import Http404
+    from django.utils._os import safe_join
+    from django.views.static import serve
+
+    candidate_roots = [
+        _Path(settings.MEDIA_ROOT),
+        _Path(settings.BASE_DIR).parent / 'front' / 'public',
+        _Path(settings.BASE_DIR).parent / 'public',
+    ]
+    for root in candidate_roots:
+        try:
+            full_path = _Path(safe_join(str(root), path))
+        except Exception:
+            raise Http404('Invalid asset path.')
+        if full_path.is_file():
+            return serve(request, path, document_root=str(root))
+    raise Http404('Asset not found.')

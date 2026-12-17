@@ -113,7 +113,7 @@ class TenantSubscription(BaseModel):
         ordering = ['-created_at']
 
     def __str__(self):
-        target = self.vendor.business_name if self.vendor else (self.supplier.company_name if self.supplier else 'Unknown')
+        target = self.vendor.business_name if self.vendor else 'Unknown'
         return f"{target} - {self.plan.name} ({self.get_status_display()})"
 
     @property

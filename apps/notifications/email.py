@@ -1,5 +1,6 @@
 import logging
 import threading
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import close_old_connections, transaction
@@ -78,19 +79,24 @@ def _run_background_vendor_notification(order_id: str):
 
 def schedule_vendor_order_notification(order) -> None:
     """
-    Queues send_vendor_order_notification(order) inside transaction.on_commit
-    on a daemon background thread so customer checkout latency is unaffected.
+    Queues send_vendor_order_notification(order) inside transaction.on_commit.
+    Uses a background thread when NOTIFICATION_ASYNC_THREAD is True (local dev), or executes
+    synchronously on commit under Passenger/WSGI workers where daemon threads may be terminated early.
     """
     order_id = str(getattr(order, 'id', order))
+    use_thread = getattr(settings, 'NOTIFICATION_ASYNC_THREAD', True)
 
     def _enqueue():
-        worker = threading.Thread(
-            target=_run_background_vendor_notification,
-            args=(order_id,),
-            daemon=True,
-            name=f"vendor-notif-{order_id[:8]}",
-        )
-        worker.start()
+        if use_thread:
+            worker = threading.Thread(
+                target=_run_background_vendor_notification,
+                args=(order_id,),
+                daemon=True,
+                name=f"vendor-notif-{order_id[:8]}",
+            )
+            worker.start()
+        else:
+            _run_background_vendor_notification(order_id)
 
     try:
         transaction.on_commit(_enqueue)

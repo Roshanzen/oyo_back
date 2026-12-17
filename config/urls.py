@@ -24,6 +24,7 @@ from apps.common.media_views import (
     MediaAssetListView,
     MediaAssetDetailView,
     serve_upload_asset,
+    serve_static_asset_fallback,
 )
 from apps.promotions.views import (
     PublicAdvertisementListView,
@@ -45,7 +46,8 @@ from apps.promotions.views import (
 from apps.catalogue.views import PublicCategoryListView, PublicCategoryDetailView
 from apps.customers.views import WishlistListView, WishlistToggleView, CustomerAddressViewSet
 from apps.cart.views import ValidateCheckoutView
-from apps.delivery.views import PublicDeliveryZoneListView
+from apps.delivery.views import PublicDeliveryZoneListView, protected_media_forbidden_view
+from apps.delivery.admin_views import AdminOrderAssignRiderView
 from apps.analytics.views import AdminOverviewView
 from apps.vendors.views import (
     AdminSellerListView,
@@ -69,6 +71,23 @@ from apps.common.admin_views import (
     AdminUserDetailConsoleView,
     AdminUsersConsoleView,
     AdminZonesConsoleView,
+)
+from apps.common.admin_phase6_views import (
+    AdminCustomersConsoleView,
+    AdminOrderDetailConsoleView,
+    AdminProductBulkConsoleView,
+    AdminProductDetailConsoleView,
+    AdminSellerSummaryConsoleView,
+)
+from apps.commissions.views import (
+    AdminCommissionRuleDetailView,
+    AdminCommissionRuleListCreateView,
+)
+from apps.reports.accounting_views import (
+    AdminAccountingExportView,
+    AdminAccountingOverviewView,
+    AdminBankReconciliationView,
+    AdminExpensesListCreateView,
 )
 
 urlpatterns = [
@@ -94,10 +113,17 @@ urlpatterns = [
     path('api/v1/media/imagekit-auth/', ImageKitAuthView.as_view(), name='imagekit_auth'),
     path('api/v1/media/resolve-image/', ResolveImageUrlView.as_view(), name='resolve_image_url'),
 
+    # Protected private delivery docs/proofs MUST NEVER be exposed directly under /media/
+    re_path(
+        r'^media/(?P<path>(?:protected_rider_docs|protected_delivery_proofs)/.*)$',
+        protected_media_forbidden_view,
+        name='protected_media_forbidden',
+    ),
+
     # Direct static file serving for /uploads/, /media/uploads/, and assets
     re_path(r'^uploads/(?P<path>.*)$', serve_upload_asset, name='serve_uploads'),
     re_path(r'^media/uploads/(?P<path>.*)$', serve_upload_asset, name='serve_media_uploads'),
-    re_path(r'^(?P<path>(src/assets/images|assets/images)/.*)$', serve, {'document_root': settings.BASE_DIR.parent / 'public'}),
+    re_path(r'^(?P<path>(src/assets/images|assets/images)/.*)$', serve_static_asset_fallback, name='serve_asset_fallback'),
 
     # Checkout & Cart Validation
     path('api/v1/checkout/validate/', ValidateCheckoutView.as_view(), name='checkout_validate'),
@@ -113,6 +139,7 @@ urlpatterns = [
     # Customer Account Addresses
     path('api/v1/account/addresses/', CustomerAddressViewSet.as_view({'get': 'list', 'post': 'create'}), name='account_addresses'),
     path('api/v1/account/addresses/<uuid:pk>/', CustomerAddressViewSet.as_view({'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'}), name='account_address_detail'),
+    path('api/v1/account/addresses/<uuid:pk>/set-default/', CustomerAddressViewSet.as_view({'post': 'set_default'}), name='account_address_set_default'),
 
     # OpenAPI 3 Schema & Interactive Documentation
     path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
@@ -160,7 +187,10 @@ urlpatterns = [
     path('api/v1/admin/sellers/', AdminSellerListView.as_view(), name='admin_sellers_v1'),
     path('api/v1/admin/sellers/<uuid:pk>/', AdminSellerDetailView.as_view(), name='admin_seller_detail_v1'),
     path('api/v1/admin/sellers/<uuid:pk>/approval/', AdminSellerApprovalView.as_view(), name='admin_seller_approval_v1'),
+    path('api/v1/admin/sellers/<uuid:pk>/summary/', AdminSellerSummaryConsoleView.as_view(), name='admin_seller_summary_v1'),
     path('api/v1/admin/orders/', AdminOrderListView.as_view(), name='admin_orders_v1'),
+    path('api/v1/admin/orders/<str:order_id>/assign-rider/', AdminOrderAssignRiderView.as_view(), name='admin_order_assign_rider_v1'),
+    path('api/v1/admin/orders/<str:pk>/', AdminOrderDetailConsoleView.as_view(), name='admin_order_detail_v1'),
     path('api/v1/admin/promotions/', AdminPromotionListCreateView.as_view(), name='admin_promotions_v1'),
     path('api/v1/admin/promotions/<uuid:pk>/', AdminPromotionDetailView.as_view(), name='admin_promotion_detail_v1'),
     path('api/v1/admin/coupons/', AdminCouponListCreateView.as_view(), name='admin_coupons_v1'),
@@ -170,7 +200,16 @@ urlpatterns = [
     path('api/v1/admin/categories/', PublicCategoryListView.as_view(), name='admin_categories_v1'),
     path('api/v1/admin/categories/<str:slug>/', PublicCategoryDetailView.as_view(), name='admin_category_detail_v1'),
     path('api/v1/admin/products/', AdminProductsConsoleView.as_view(), name='admin_products_v1'),
+    path('api/v1/admin/products/bulk/<str:action>/', AdminProductBulkConsoleView.as_view(), name='admin_products_bulk_v1'),
     path('api/v1/admin/products/<str:pk>/moderation/', AdminProductModerationConsoleView.as_view(), name='admin_product_moderation_v1'),
+    path('api/v1/admin/products/<str:pk>/', AdminProductDetailConsoleView.as_view(), name='admin_product_detail_v1'),
+    path('api/v1/admin/customers/', AdminCustomersConsoleView.as_view(), name='admin_customers_v1'),
+    path('api/v1/admin/commissions/', AdminCommissionRuleListCreateView.as_view(), name='admin_commissions_v1'),
+    path('api/v1/admin/commissions/<str:pk>/', AdminCommissionRuleDetailView.as_view(), name='admin_commission_detail_v1'),
+    path('api/v1/admin/accounting/overview/', AdminAccountingOverviewView.as_view(), name='admin_accounting_overview_v1'),
+    path('api/v1/admin/accounting/expenses/', AdminExpensesListCreateView.as_view(), name='admin_accounting_expenses_v1'),
+    path('api/v1/admin/accounting/bank-reconciliation/', AdminBankReconciliationView.as_view(), name='admin_accounting_bank_reconciliation_v1'),
+    path('api/v1/admin/accounting/exports/', AdminAccountingExportView.as_view(), name='admin_accounting_exports_v1'),
     path('api/v1/admin/payments/', AdminPaymentsConsoleView.as_view(), name='admin_payments_v1'),
     path('api/v1/admin/refunds/', AdminRefundsConsoleView.as_view(), name='admin_refunds_v1'),
     path('api/v1/admin/refunds/<str:pk>/', AdminRefundDetailConsoleView.as_view(), name='admin_refund_detail_v1'),

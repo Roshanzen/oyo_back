@@ -137,6 +137,16 @@ def serialize_store_profile(store: Store, request) -> dict:
         'contact_email': store.contact_email or (vendor.user.email if vendor and hasattr(vendor, 'user') else ""),
         'notification_email': store.notification_email or "",
         'contact_phone': store.contact_phone or (getattr(vendor.user, 'phone_number', '') if vendor and hasattr(vendor, 'user') else ""),
+        'whatsapp_number': getattr(store, 'whatsapp_number', '') or "",
+        'latitude': float(store.latitude) if getattr(store, 'latitude', None) is not None else 27.7172,
+        'longitude': float(store.longitude) if getattr(store, 'longitude', None) is not None else 85.3240,
+        'pickup_enabled': bool(getattr(store, 'pickup_enabled', False)),
+        'is_closed_for_holiday': bool(getattr(store, 'is_closed_for_holiday', False)),
+        'holiday_schedule': getattr(store, 'holiday_schedule', []) or [],
+        'service_areas': getattr(store, 'service_areas', []) or [],
+        'shipping_policy': getattr(store, 'shipping_policy', '') or "",
+        'return_policy': getattr(store, 'return_policy', '') or "",
+        'is_active': bool(store.is_active),
         'created_at': store.created_at.isoformat() if store.created_at else "",
         'updated_at': store.updated_at.isoformat() if store.updated_at else ""
     }
@@ -332,6 +342,41 @@ class SellerStoreProfileView(APIView):
                     store.max_local_delivery_km = max(0.5, float(max_delivery_val))
                 except (ValueError, TypeError):
                     pass
+
+            if 'contact_phone' in data:
+                store.contact_phone = str(data.get('contact_phone') or '').strip()[:20]
+            if 'whatsapp_number' in data:
+                store.whatsapp_number = str(data.get('whatsapp_number') or '').strip()[:25]
+            if 'shipping_policy' in data:
+                store.shipping_policy = str(data.get('shipping_policy') or '').strip()
+            if 'return_policy' in data:
+                store.return_policy = str(data.get('return_policy') or '').strip()
+            if 'pickup_enabled' in data:
+                store.pickup_enabled = str(data.get('pickup_enabled')).lower() in ('true', '1', 'yes') or data.get('pickup_enabled') is True
+            if 'is_closed_for_holiday' in data:
+                store.is_closed_for_holiday = str(data.get('is_closed_for_holiday')).lower() in ('true', '1', 'yes') or data.get('is_closed_for_holiday') is True
+            if 'is_active' in data:
+                store.is_active = str(data.get('is_active')).lower() in ('true', '1', 'yes') or data.get('is_active') is True
+
+            import json as _json
+            for json_field in ('holiday_schedule', 'service_areas'):
+                if json_field in data:
+                    raw_val = data.get(json_field)
+                    if isinstance(raw_val, str):
+                        try:
+                            raw_val = _json.loads(raw_val)
+                        except (ValueError, TypeError):
+                            raw_val = [x.strip() for x in raw_val.split(',') if x.strip()]
+                    if isinstance(raw_val, list):
+                        setattr(store, json_field, raw_val)
+
+            for coord_key in ('latitude', 'longitude'):
+                if coord_key in data and data.get(coord_key) not in (None, ''):
+                    try:
+                        from decimal import Decimal
+                        setattr(store, coord_key, Decimal(str(data.get(coord_key))))
+                    except Exception:
+                        pass
 
             # Logo handling
             remove_logo = str(data.get('remove_logo', '')).lower() in ('true', '1', 'yes')

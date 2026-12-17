@@ -232,6 +232,12 @@ class ValidateCheckoutView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        try:
+            from apps.inventory.services import InventoryService
+            InventoryService.release_expired_reservations_if_due()
+        except Exception:
+            pass
+
         cart = get_or_create_cart(request)
         if not cart.items.exists():
             return Response({
@@ -300,6 +306,35 @@ class ValidateCheckoutView(APIView):
                 }, status=status.HTTP_400_BAD_REQUEST)
 
         deliv_opt = data.get('delivery_option') or data.get('deliveryOption')
+        raw_alt_phone = (data.get('alternate_phone') or '').strip()
+        if raw_alt_phone:
+            from apps.common.phone_utils import normalize_nepal_delivery_phone
+            if not normalize_nepal_delivery_phone(raw_alt_phone):
+                return Response({
+                    'valid': False,
+                    'message': 'Please enter a valid 10-digit alternate contact number.',
+                    'authoritative_cart': CartSerializer(cart).data
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_sched_date = data.get('scheduled_date')
+        raw_sched_slot = (data.get('scheduled_time_slot') or '').strip()
+        if raw_sched_date:
+            from django.utils import timezone
+            from django.utils.dateparse import parse_date
+            parsed_d = parse_date(str(raw_sched_date))
+            if not parsed_d or parsed_d < timezone.localdate():
+                return Response({
+                    'valid': False,
+                    'message': 'Scheduled delivery date must be today or a future date.',
+                    'authoritative_cart': CartSerializer(cart).data
+                }, status=status.HTTP_400_BAD_REQUEST)
+        if (deliv_opt or '').upper() == 'SCHEDULED_DELIVERY' and (not raw_sched_date or not raw_sched_slot):
+            return Response({
+                'valid': False,
+                'message': 'Please select both a delivery date and time slot for scheduled delivery.',
+                'authoritative_cart': CartSerializer(cart).data
+            }, status=status.HTTP_400_BAD_REQUEST)
+
         if (deliv_opt or '').upper() in ['EXPRESS', 'EXPRESS_12_MINS', 'INSTANT']:
             cust_lat = data.get('latitude') or data.get('lat')
             cust_lng = data.get('longitude') or data.get('lng')

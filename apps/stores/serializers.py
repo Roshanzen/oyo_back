@@ -1,5 +1,19 @@
 from rest_framework import serializers
+from apps.common.distance import compute_road_distance_and_eta, parse_request_coords
 from apps.stores.models import Store
+
+
+def _attach_store_distance(data, instance, request):
+    cust_lat, cust_lng = parse_request_coords(request)
+    st_lat = float(instance.latitude) if instance.latitude is not None else None
+    st_lng = float(instance.longitude) if instance.longitude is not None else None
+    dist_info = compute_road_distance_and_eta(cust_lat, cust_lng, st_lat, st_lng)
+    data['latitude'] = st_lat
+    data['longitude'] = st_lng
+    data['distance_km'] = dist_info['distance_km'] if dist_info else None
+    data['estimated_minutes'] = dist_info['estimated_minutes'] if dist_info else None
+    data['delivery_time'] = dist_info['delivery_time'] if dist_info else None
+    data['delivery_time_mins'] = dist_info['delivery_time'] if dist_info else None
 
 _PLACEHOLDER_PHONE_DIGITS = {
     '9800000000', '0000000000', '015544332', '15544332',
@@ -113,7 +127,7 @@ class StoreDetailSerializer(serializers.ModelSerializer):
             data['cover_banner'] = resolved_banner
 
         data['rating'] = avg_rating
-        data['delivery_time_mins'] = '10-15 mins'
+        _attach_store_distance(data, instance, request)
         data['open_time'] = instance.opening_time.strftime('%I:%M %p') if instance.opening_time else '09:00 AM'
         data['close_time'] = instance.closing_time.strftime('%I:%M %p') if instance.closing_time else '09:00 PM'
         data['opening_time'] = data['open_time']
@@ -189,7 +203,8 @@ class StoreListSerializer(serializers.ModelSerializer):
         model = Store
         fields = [
             'id', 'name', 'slug', 'description', 'logo_url', 'banner_url', 'logo', 'banner',
-            'contact_phone', 'vendor_name', 'is_active', 'is_verified', 'kyc_status'
+            'contact_phone', 'vendor_name', 'is_active', 'is_verified', 'kyc_status',
+            'latitude', 'longitude', 'address', 'area_ward', 'max_local_delivery_km'
         ]
 
     def to_representation(self, instance):
@@ -241,7 +256,7 @@ class StoreListSerializer(serializers.ModelSerializer):
             data['cover_banner'] = resolved_banner
 
         data['rating'] = avg_rating
-        data['delivery_time_mins'] = '10-15 mins'
+        _attach_store_distance(data, instance, request)
         data['open_time'] = instance.opening_time.strftime('%I:%M %p') if instance.opening_time else '09:00 AM'
         data['close_time'] = instance.closing_time.strftime('%I:%M %p') if instance.closing_time else '09:00 PM'
         data['opening_time'] = data['open_time']

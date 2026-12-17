@@ -8,7 +8,7 @@ class OrderItemSerializer(serializers.ModelSerializer):
         model = OrderItem
         fields = [
             'id', 'variant', 'product_name', 'product_title_snapshot', 'store_name_snapshot',
-            'store_name', 'variant_sku', 'attributes_snapshot', 'unit_price', 'quantity',
+            'store_name', 'variant_sku', 'image_url', 'attributes_snapshot', 'unit_price', 'quantity',
             'total_price', 'tax_rate', 'tax_amount'
         ]
         read_only_fields = ['id']
@@ -30,6 +30,12 @@ class OrderItemSerializer(serializers.ModelSerializer):
         ret['size'] = attrs.get('size') or ''
         ret['variant_name'] = attrs.get('name') or ''
         ret['product_name'] = instance.product_title_snapshot or instance.product_name or ''
+        img_url = getattr(instance, 'image_url', '') or ''
+        if not img_url and getattr(instance, 'variant', None) and getattr(instance.variant, 'product', None):
+            prod_imgs = list(instance.variant.product.images.all())
+            first_img = next((img for img in prod_imgs if img.is_primary), None) or (prod_imgs[0] if prod_imgs else None)
+            img_url = first_img.image_url if first_img else ''
+        ret['image_url'] = img_url
         return ret
 
 
@@ -182,11 +188,11 @@ def build_order_items_by_vendor(instance):
         v_items = []
         for item in sub.items.all():
             prod = getattr(item.variant, 'product', None) if getattr(item, 'variant', None) else None
-            first_img = None
-            if prod and hasattr(prod, 'images'):
+            img_url = getattr(item, 'image_url', '') or ''
+            if not img_url and prod and hasattr(prod, 'images'):
                 prod_imgs = list(prod.images.all())
                 first_img = next((img for img in prod_imgs if img.is_primary), None) or (prod_imgs[0] if prod_imgs else None)
-            img_url = first_img.image_url if first_img else ''
+                img_url = first_img.image_url if first_img else ''
             unit_str = getattr(prod, 'unit', 'piece') or 'piece' if prod else 'piece'
             u_price = float(item.unit_price or 0.0)
             t_price = float(item.total_price or (u_price * item.quantity))
@@ -240,7 +246,8 @@ class OrderDetailSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = [
-            'id', 'order_number', 'customer_email', 'delivery_phone', 'status',
+            'id', 'order_number', 'customer_email', 'delivery_phone', 'alternate_phone',
+            'delivery_option', 'scheduled_date', 'scheduled_time_slot', 'status',
             'subtotal', 'discount_total', 'delivery_total', 'tax_total',
             'grand_total', 'currency', 'payment_method', 'payment_status',
             'shipping_address_snapshot', 'customer_notes',
@@ -323,7 +330,10 @@ class OrderDetailSerializer(serializers.ModelSerializer):
         ret['handling_fee'] = 0.0
         ret['coupon_discount'] = float(instance.discount_total or 0)
         ret['estimated_delivery_mins'] = 12
-        ret['delivery_option'] = 'EXPRESS_12_MINS'
+        ret['delivery_option'] = getattr(instance, 'delivery_option', '') or 'EXPRESS_12_MINS'
+        ret['scheduled_date'] = instance.scheduled_date.isoformat() if getattr(instance, 'scheduled_date', None) else None
+        ret['scheduled_time_slot'] = getattr(instance, 'scheduled_time_slot', '') or ''
+        ret['alternate_phone'] = getattr(instance, 'alternate_phone', '') or ''
         return ret
 
 
@@ -434,20 +444,50 @@ class CheckoutRequestSerializer(serializers.Serializer):
     shipping_address = serializers.DictField(required=False, allow_null=True, help_text="Inline address dict if address_id not supplied")
     delivery_address = serializers.DictField(required=False, allow_null=True, help_text="Frontend alias for shipping_address")
     delivery_phone = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Customer delivery mobile phone number")
+    alternate_phone = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Alternate contact number for order delivery")
     phone_number = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Alias for delivery_phone")
     phone = serializers.CharField(required=False, allow_blank=True, max_length=20, help_text="Alias for delivery_phone")
     payment_method = serializers.CharField(default='COD')
     delivery_option = serializers.CharField(required=False, allow_blank=True)
+    scheduled_date = serializers.DateField(required=False, allow_null=True)
+    scheduled_time_slot = serializers.CharField(required=False, allow_blank=True, max_length=60)
     notes = serializers.CharField(required=False, allow_blank=True)
     customer_notes = serializers.CharField(required=False, allow_blank=True)
     coupon_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
     def validate(self, attrs):
+        from django.utils import timezone
+        from apps.common.phone_utils import normalize_nepal_delivery_phone
+
         # Map alternate frontend names
         if 'delivery_address' in attrs and not attrs.get('shipping_address'):
             attrs['shipping_address'] = attrs['delivery_address']
         if 'notes' in attrs and not attrs.get('customer_notes'):
             attrs['customer_notes'] = attrs['notes']
+
+        raw_alt = (attrs.get('alternate_phone') or '').strip()
+        if raw_alt:
+            norm_alt = normalize_nepal_delivery_phone(raw_alt)
+            if not norm_alt:
+                raise serializers.ValidationError({
+                    'alternate_phone': 'Please enter a valid 10-digit Nepal alternate contact number.'
+                })
+            attrs['alternate_phone'] = norm_alt
+        else:
+            attrs['alternate_phone'] = ''
+
+        sched_date = attrs.get('scheduled_date')
+        if sched_date is not None and sched_date < timezone.localdate():
+            raise serializers.ValidationError({
+                'scheduled_date': 'Scheduled delivery date cannot be in the past.'
+            })
+
+        deliv_opt = (attrs.get('delivery_option') or 'EXPRESS_12_MINS').upper()
+        if deliv_opt == 'SCHEDULED_DELIVERY':
+            if not sched_date or not (attrs.get('scheduled_time_slot') or '').strip():
+                raise serializers.ValidationError({
+                    'scheduled_time_slot': 'Please select both a delivery date and time slot for scheduled delivery.'
+                })
 
         pm = (attrs.get('payment_method') or 'COD').upper()
         if pm in ['CASH_ON_DELIVERY', 'COD']:

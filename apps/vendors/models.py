@@ -155,6 +155,8 @@ class SellerApplication(BaseModel):
     ward_number = models.CharField(max_length=10, blank=True)
     complete_address = models.CharField(max_length=255)
     postal_code = models.CharField(max_length=20, blank=True)
+    latitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
+    longitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
 
     # Document References
     registration_doc_url = models.URLField(max_length=500, blank=True)

@@ -155,14 +155,16 @@ class PublicVendorSerializer(serializers.ModelSerializer):
     tags = serializers.SerializerMethodField()
     lat = serializers.SerializerMethodField()
     lng = serializers.SerializerMethodField()
+    estimated_minutes = serializers.SerializerMethodField()
+    delivery_time = serializers.SerializerMethodField()
 
     class Meta:
         model = VendorProfile
         fields = (
-            'id', 'name', 'slug', 'rating', 'delivery_time_mins', 'verified',
-            'approval_status', 'is_online', 'description', 'distance_km',
-            'location', 'image', 'logo_url', 'cover_image_url', 'max_local_delivery_km',
-            'tags', 'lat', 'lng'
+            'id', 'name', 'slug', 'rating', 'delivery_time_mins', 'delivery_time',
+            'estimated_minutes', 'verified', 'approval_status', 'is_online',
+            'description', 'distance_km', 'location', 'image', 'logo_url',
+            'cover_image_url', 'max_local_delivery_km', 'tags', 'lat', 'lng'
         )
 
     def _primary_store(self, obj):
@@ -170,11 +172,30 @@ class PublicVendorSerializer(serializers.ModelSerializer):
             return None
         return obj.stores.filter(is_active=True).first() or obj.stores.first()
 
+    def _distance_info(self, obj):
+        from apps.common.distance import compute_road_distance_and_eta, parse_request_coords
+        cust_lat, cust_lng = parse_request_coords(self.context.get('request'))
+        return compute_road_distance_and_eta(
+            cust_lat,
+            cust_lng,
+            self.get_lat(obj),
+            self.get_lng(obj),
+        )
+
     def get_rating(self, obj):
         return 4.8
 
     def get_delivery_time_mins(self, obj):
-        return '10-15 mins'
+        info = self._distance_info(obj)
+        return info['delivery_time'] if info else None
+
+    def get_delivery_time(self, obj):
+        info = self._distance_info(obj)
+        return info['delivery_time'] if info else None
+
+    def get_estimated_minutes(self, obj):
+        info = self._distance_info(obj)
+        return info['estimated_minutes'] if info else None
 
     def get_verified(self, obj):
         return obj.status == 'APPROVED'
@@ -188,7 +209,8 @@ class PublicVendorSerializer(serializers.ModelSerializer):
         return obj.status == 'APPROVED'
 
     def get_distance_km(self, obj):
-        return 0.8
+        info = self._distance_info(obj)
+        return info['distance_km'] if info else None
 
     def get_location(self, obj):
         store = self._primary_store(obj)
@@ -218,11 +240,19 @@ class PublicVendorSerializer(serializers.ModelSerializer):
 
     def get_lat(self, obj):
         store = self._primary_store(obj)
-        return float(store.latitude) if store and store.latitude else 27.7033
+        if store and store.latitude is not None:
+            return float(store.latitude)
+        if getattr(obj, 'latitude', None) is not None:
+            return float(obj.latitude)
+        return None
 
     def get_lng(self, obj):
         store = self._primary_store(obj)
-        return float(store.longitude) if store and store.longitude else 85.3120
+        if store and store.longitude is not None:
+            return float(store.longitude)
+        if getattr(obj, 'longitude', None) is not None:
+            return float(obj.longitude)
+        return None
 
 
 class AdminSellerListSerializer(serializers.ModelSerializer):

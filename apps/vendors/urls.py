@@ -15,6 +15,7 @@ from .views import (
 from .application_views import (
     SellerApplicationApplyView,
     SellerApplicationTrackView,
+    SellerOnboardingDocumentUploadView,
     AdminSellerApplicationListView,
     AdminSellerApplicationDetailView,
     AdminSellerApplicationStatusView,
@@ -34,6 +35,7 @@ urlpatterns = [
     # Seller Application & Activation
     path('applications/apply/', SellerApplicationApplyView.as_view(), name='application_apply'),
     path('applications/track/', SellerApplicationTrackView.as_view(), name='application_track'),
+    path('applications/upload-document/', SellerOnboardingDocumentUploadView.as_view(), name='application_upload_document'),
     path('admin/applications/', AdminSellerApplicationListView.as_view(), name='admin_applications_list'),
     path('admin/applications/<str:pk>/', AdminSellerApplicationDetailView.as_view(), name='admin_application_detail'),
     path('admin/applications/<str:pk>/status/', AdminSellerApplicationStatusView.as_view(), name='admin_application_status'),

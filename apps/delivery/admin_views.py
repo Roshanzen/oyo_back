@@ -11,6 +11,7 @@ from rest_framework.views import APIView
 
 from apps.common.pagination import StandardResultsSetPagination
 from apps.common.permissions import IsFinanceOrSuperAdmin, IsPlatformAdmin
+from apps.common.utils import is_valid_uuid
 from apps.delivery.models import (
     ACTIVE_ASSIGNMENT_STATUSES,
     CODSettlement,
@@ -243,8 +244,69 @@ class AdminRiderDetailView(APIView):
             agent.max_active_assignments = max(1, min(10, int(request.data['max_active_assignments'])))
         if 'service_zone_ids' in request.data and isinstance(request.data['service_zone_ids'], list):
             agent.service_zones.set(request.data['service_zone_ids'])
+        if 'verification_status' in request.data:
+            v_status = str(request.data['verification_status']).upper()
+            if v_status not in RiderVerificationStatus.values:
+                return Response({'success': False, 'detail': 'Invalid verification_status.'}, status=status.HTTP_400_BAD_REQUEST)
+            agent.verification_status = v_status
+        if 'availability_status' in request.data:
+            a_status = str(request.data['availability_status']).upper()
+            if a_status not in RiderAvailabilityStatus.values:
+                return Response({'success': False, 'detail': 'Invalid availability_status.'}, status=status.HTTP_400_BAD_REQUEST)
+            agent.availability_status = a_status
+            agent.is_online = a_status != RiderAvailabilityStatus.OFFLINE
         agent.save()
         return Response({'success': True, 'rider': DeliveryAgentDetailSerializer(agent).data})
+
+
+class AdminOrderAssignRiderView(APIView):
+    """POST /api/v1/admin/orders/<order_id>/assign-rider/ — Dispatch a rider for a parent order."""
+    permission_classes = [IsPlatformAdmin]
+
+    def post(self, request, order_id):
+        from apps.orders.models import Order
+        agent_id = request.data.get('agent_id') or request.data.get('rider_id')
+        sub_order_id = request.data.get('sub_order_id')
+        if not agent_id:
+            return Response(
+                {'success': False, 'detail': 'agent_id (or rider_id) is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if is_valid_uuid(order_id):
+            order = Order.objects.filter(id=order_id).first()
+        else:
+            order = Order.objects.filter(order_number=order_id).first()
+        if not order:
+            return Response({'success': False, 'detail': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        subs = order.suborders.all()
+        if sub_order_id:
+            subs = subs.filter(id=sub_order_id)
+        target_sub = (
+            subs.exclude(status__in=[OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.REFUNDED]).first()
+            or subs.first()
+        )
+        if not target_sub:
+            return Response({'success': False, 'detail': 'No sub-orders found for this order.'}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            asg = DeliveryDispatchService.assign_rider(
+                target_id=str(target_sub.id),
+                agent_id=agent_id,
+                admin_user=request.user,
+                remarks=request.data.get('remarks', ''),
+            )
+            return Response(
+                {
+                    'success': True,
+                    'message': 'Rider assigned successfully.',
+                    'assignment': DeliveryAssignmentDetailSerializer(asg).data,
+                },
+                status=status.HTTP_200_OK,
+            )
+        except (ValueError, DeliveryAgent.DoesNotExist) as exc:
+            return Response({'success': False, 'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class AdminRiderStatusActionView(APIView):

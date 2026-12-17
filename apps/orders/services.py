@@ -26,6 +26,9 @@ class CheckoutService:
         delivery_option: str = 'EXPRESS_12_MINS',
         coupon_code: str = None,
         delivery_phone: str = '',
+        alternate_phone: str = '',
+        scheduled_date=None,
+        scheduled_time_slot: str = '',
     ) -> Order:
         """
         Executes atomic multi-vendor checkout:
@@ -37,6 +40,12 @@ class CheckoutService:
         6. Generates Parent Order and VendorSubOrders.
         7. Clears customer cart.
         """
+        try:
+            from apps.inventory.services import InventoryService
+            InventoryService.release_expired_reservations_if_due()
+        except Exception:
+            pass
+
         try:
             cart = Cart.objects.select_for_update().filter(user=user).first()
         except Exception:
@@ -164,6 +173,7 @@ class CheckoutService:
 
         norm_payment = 'COD' if (payment_method or '').upper() in ['COD', 'CASH_ON_DELIVERY', 'CASH'] else payment_method
         initial_status = OrderStatus.CONFIRMED if norm_payment == 'COD' else OrderStatus.PENDING_PAYMENT
+        norm_alt_phone = normalize_nepal_delivery_phone(alternate_phone) if alternate_phone else ''
         parent_order = Order.objects.create(
             order_number=order_number,
             customer=user,
@@ -175,6 +185,10 @@ class CheckoutService:
             payment_method=norm_payment,
             payment_status='UNPAID',
             delivery_phone=resolved_delivery_phone,
+            alternate_phone=norm_alt_phone,
+            delivery_option=(delivery_option or 'EXPRESS_12_MINS')[:40],
+            scheduled_date=scheduled_date,
+            scheduled_time_slot=(scheduled_time_slot or '')[:60],
             shipping_address_snapshot=shipping_address_data,
             customer_notes=customer_notes
         )
@@ -203,11 +217,9 @@ class CheckoutService:
                 sub_delivery = round(order_delivery_total / Decimal(num_vendors), 2)
                 allocated_delivery += sub_delivery
 
-            # Commission calculation (vendor override if specified, else default 10%)
-            commission_rate = getattr(vendor, 'commission_rate_override', None) if vendor else None
-            if commission_rate is None:
-                commission_rate = Decimal('10.00')
-            commission_amount = round((sub_subtotal * (commission_rate / Decimal('100.00'))), 2)
+            # Commission calculation (Vendor override -> Vendor rule -> Category rule -> Global default)
+            from apps.commissions.services import CommissionService
+            commission_rate, commission_amount = CommissionService.compute_suborder_commission(vendor, sub_items)
             vendor_net = sub_subtotal - commission_amount
 
             st_name = store.name if store else (vendor.business_name if vendor else '')
@@ -238,6 +250,15 @@ class CheckoutService:
                 order_tax_total = Decimal('0.00')
 
                 p_title = item.variant.product.name if (item.variant and hasattr(item.variant, 'product')) else ''
+                snapshot_img = ''
+                if getattr(item.variant, 'images', None):
+                    v_imgs = list(item.variant.images.all())
+                    if v_imgs:
+                        snapshot_img = v_imgs[0].image_url or ''
+                if not snapshot_img and item.variant and getattr(item.variant, 'product', None):
+                    p_imgs = list(item.variant.product.images.all())
+                    p_first = next((im for im in p_imgs if im.is_primary), None) or (p_imgs[0] if p_imgs else None)
+                    snapshot_img = p_first.image_url if p_first else ''
                 OrderItem.objects.create(
                     sub_order=sub_order,
                     store=store,
@@ -246,6 +267,7 @@ class CheckoutService:
                     product_title_snapshot=p_title,
                     store_name_snapshot=st_name,
                     variant_sku=item.variant.sku,
+                    image_url=snapshot_img[:500],
                     attributes_snapshot=item.variant.attributes,
                     unit_price=u_price,
                     quantity=item.quantity,

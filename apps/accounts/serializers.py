@@ -637,10 +637,11 @@ class UserDetailSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'email', 'username', 'phone_number', 'first_name', 'last_name',
             'full_name', 'role', 'is_verified', 'is_vendor', 'avatar_url',
+            'two_factor_enabled',
             'created_at', 'profile', 'vendor', 'has_vendor_access',
             'rider', 'has_rider_access', 'is_rider'
         ]
-        read_only_fields = ['id', 'email', 'username', 'role', 'is_verified', 'is_vendor', 'created_at']
+        read_only_fields = ['id', 'email', 'username', 'role', 'is_verified', 'is_vendor', 'two_factor_enabled', 'created_at']
 
     def get_is_vendor(self, obj):
         return getattr(obj, 'is_vendor', False)
@@ -746,7 +747,15 @@ class LogoutSerializer(serializers.Serializer):
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):
-    email = serializers.CharField(required=True, help_text="Registered email address or phone number")
+    email = serializers.CharField(required=False, allow_blank=True, help_text="Registered email address, username, or phone number")
+    identifier = serializers.CharField(required=False, allow_blank=True, help_text="Alias for email/username/phone")
+
+    def validate(self, attrs):
+        target = (attrs.get('email') or attrs.get('identifier') or '').strip()
+        if not target:
+            raise serializers.ValidationError({'email': 'Please enter your registered email, username, or phone number.'})
+        attrs['email'] = target
+        return attrs
 
 
 class PasswordResetConfirmSerializer(serializers.Serializer):

@@ -113,6 +113,10 @@ class AdminOverviewKPIsSerializer(serializers.Serializer):
     total_products = serializers.IntegerField()
     pending_products = serializers.IntegerField()
     platform_commission = serializers.FloatField()
+    average_order_value = serializers.FloatField(required=False, default=0.0)
+    gross_profit = serializers.FloatField(required=False, default=0.0)
+    net_profit = serializers.FloatField(required=False, default=0.0)
+    sales_growth_percentage = serializers.FloatField(required=False, default=0.0)
     total_refunds = serializers.FloatField()
     pending_refunds = serializers.IntegerField()
     open_support_tickets = serializers.IntegerField()
@@ -151,6 +155,7 @@ class AdminOverviewRecentApplicationSerializer(serializers.Serializer):
 class AdminOverviewResponseSerializer(serializers.Serializer):
     filter = AdminOverviewFilterSerializer()
     kpis = AdminOverviewKPIsSerializer()
+    top_performing_vendors = TopVendorItemSerializer(many=True, required=False, default=list)
     revenue_series = AdminOverviewRevenuePointSerializer(many=True)
     recent_orders = AdminOverviewRecentOrderSerializer(many=True)
     recent_applications = AdminOverviewRecentApplicationSerializer(many=True)

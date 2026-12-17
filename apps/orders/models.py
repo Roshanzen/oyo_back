@@ -58,6 +58,10 @@ class Order(BaseModel):
     
     # Snapshot of shipping and billing destination
     delivery_phone = models.CharField('Delivery Phone Number', max_length=20, blank=True, default='', db_index=True)
+    alternate_phone = models.CharField('Alternate Contact Number', max_length=20, blank=True, default='')
+    delivery_option = models.CharField(max_length=40, default='EXPRESS_12_MINS', db_index=True)
+    scheduled_date = models.DateField(null=True, blank=True, db_index=True)
+    scheduled_time_slot = models.CharField(max_length=60, blank=True, default='')
     shipping_address_snapshot = models.JSONField(
         default=dict,
         help_text='Immutable snapshot of destination address at time of purchase'
@@ -179,6 +183,7 @@ class OrderItem(BaseModel):
         help_text='Immutable snapshot of store name at the time of purchase'
     )
     variant_sku = models.CharField(max_length=100)
+    image_url = models.CharField(max_length=500, blank=True, default='')
     attributes_snapshot = models.JSONField(default=dict, blank=True)
     unit_price = models.DecimalField(max_digits=12, decimal_places=2)
     quantity = models.PositiveIntegerField(default=1)

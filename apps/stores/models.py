@@ -31,11 +31,16 @@ class Store(BaseModel, SoftDeletableModel):
         help_text="Optional email address for receiving new customer order alerts"
     )
     contact_phone = models.CharField(max_length=20, blank=True)
+    whatsapp_number = models.CharField(max_length=25, blank=True, default='')
     address = models.CharField(max_length=255, blank=True)
     area_ward = models.CharField(max_length=255, blank=True, help_text="Store location area / ward")
     latitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
     longitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True)
     max_local_delivery_km = models.FloatField(default=15.0, help_text="Maximum local express delivery radius in km")
+    pickup_enabled = models.BooleanField(default=False, help_text="Allow customers to pick up orders from store")
+    service_areas = models.JSONField(default=list, blank=True, help_text="Neighborhoods / delivery zones covered")
+    holiday_schedule = models.JSONField(default=list, blank=True, help_text="Scheduled store holiday dates/ranges")
+    is_closed_for_holiday = models.BooleanField(default=False)
     
     # Store Policies & Hours
     opening_time = models.TimeField(null=True, blank=True, help_text="Daily opening time")

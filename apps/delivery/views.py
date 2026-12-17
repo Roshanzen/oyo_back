@@ -1,5 +1,8 @@
+from pathlib import Path
+from django.conf import settings
 from django.db.models import Q
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, JsonResponse
+from django.utils._os import safe_join
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import generics, status
@@ -220,6 +223,36 @@ class RiderActivationSubmitView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _open_protected_delivery_file(file_field):
+    """Open private delivery file from PrivateDeliveryStorage, falling back to legacy MEDIA_ROOT if unmigrated."""
+    try:
+        return file_field.open('rb')
+    except FileNotFoundError:
+        rel_name = getattr(file_field, 'name', '') or ''
+        if rel_name:
+            try:
+                legacy_path = Path(safe_join(str(settings.MEDIA_ROOT), rel_name))
+                if legacy_path.is_file():
+                    return legacy_path.open('rb')
+            except (ValueError, SuspiciousFileOperation if 'SuspiciousFileOperation' in globals() else OSError):
+                pass
+        raise
+
+
+def protected_media_forbidden_view(request, path=None):
+    """Block unauthenticated/direct public serving of protected delivery KYC or proof paths under /media/."""
+    return JsonResponse(
+        {
+            'success': False,
+            'error': {
+                'code': 'FORBIDDEN_MEDIA_PATH',
+                'message': 'Direct public access to protected delivery files is forbidden. Use the authorized download API.',
+            },
+        },
+        status=status.HTTP_403_FORBIDDEN,
+    )
+
+
 class ProtectedRiderDocumentView(APIView):
     """
     Authorized document download/preview for Rider KYC documents.
@@ -242,7 +275,7 @@ class ProtectedRiderDocumentView(APIView):
             return Response({'detail': 'You do not have permission to access this protected document.'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
-            fh = doc.file.open('rb')
+            fh = _open_protected_delivery_file(doc.file)
         except FileNotFoundError:
             raise Http404("Document file not found on storage.")
         content_type = doc.mime_type or 'application/octet-stream'
@@ -279,7 +312,7 @@ class ProtectedDeliveryProofPhotoView(APIView):
             return Response({'detail': 'You do not have permission to access this delivery proof.'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
-            fh = proof.photo.open('rb')
+            fh = _open_protected_delivery_file(proof.photo)
         except FileNotFoundError:
             raise Http404("Proof file not found on storage.")
         return FileResponse(fh)

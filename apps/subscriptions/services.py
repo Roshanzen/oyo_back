@@ -91,13 +91,10 @@ class SubscriptionService:
         tax_amount = round(price * Decimal('0.13'), 2) # Nepal 13% VAT
         grand_total = price + tax_amount
 
-        is_vendor = hasattr(tenant, 'business_name')
-        vendor_arg = tenant if is_vendor else None
-        supplier_arg = tenant if not is_vendor else None
+        vendor_arg = tenant if hasattr(tenant, 'business_name') else None
 
         subscription, _ = TenantSubscription.objects.update_or_create(
             vendor=vendor_arg,
-            supplier=supplier_arg,
             defaults={
                 'plan': plan,
                 'billing_interval': billing_interval,

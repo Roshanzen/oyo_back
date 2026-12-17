@@ -1,5 +1,6 @@
 import os
 import sys
+import importlib.util
 from pathlib import Path
 from datetime import timedelta
 from dotenv import load_dotenv
@@ -75,6 +76,11 @@ INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    *(
+        ['whitenoise.middleware.WhiteNoiseMiddleware']
+        if importlib.util.find_spec('whitenoise')
+        else []
+    ),
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
@@ -138,6 +144,7 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
+PRIVATE_STORAGE_ROOT = BASE_DIR / 'private_media'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -227,17 +234,36 @@ CSRF_TRUSTED_ORIGINS = [
     'http://127.0.0.1:8000',
 ]
 
-# Redis Cache & Celery
-REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379/1')
-CACHES = {
-    'default': {
-        'BACKEND': 'django.core.cache.backends.locmem.LocMemCache' if not os.getenv('REDIS_URL') and DEBUG else 'django_redis.cache.RedisCache',
-        'LOCATION': REDIS_URL,
-        'OPTIONS': {
-            'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+# Cache & Celery (graceful cPanel / Redis-free fallback)
+RAW_REDIS_URL = (os.getenv('REDIS_URL') or '').strip()
+CACHE_BACKEND_MODE = (os.getenv('CACHE_BACKEND') or ('redis' if RAW_REDIS_URL else 'locmem')).strip().lower()
+REDIS_URL = RAW_REDIS_URL or 'redis://localhost:6379/1'
+
+if CACHE_BACKEND_MODE == 'redis' and RAW_REDIS_URL:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': RAW_REDIS_URL,
+            'OPTIONS': {
+                'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+                'IGNORE_EXCEPTIONS': True,
+            },
         }
     }
-}
+elif CACHE_BACKEND_MODE == 'db':
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
+            'LOCATION': os.getenv('DB_CACHE_TABLE', 'oyopasal_cache_table'),
+        }
+    }
+else:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'oyopasal-locmem-cache',
+        }
+    }
 
 # Email Service Configuration (SMTP via env vars, Resend API, or Console fallback)
 EMAIL_HOST = os.getenv('EMAIL_HOST', '').strip()
@@ -264,6 +290,16 @@ FRONTEND_URL = os.getenv(
 
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://localhost:6379/0')
 CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://localhost:6379/0')
+CELERY_TASK_ALWAYS_EAGER = (
+    os.getenv('CELERY_TASK_ALWAYS_EAGER', 'False' if RAW_REDIS_URL else 'True')
+    .strip()
+    .lower() in ('true', '1', 'yes')
+)
+NOTIFICATION_ASYNC_THREAD = (
+    os.getenv('NOTIFICATION_ASYNC_THREAD', 'True' if DEBUG else 'False')
+    .strip()
+    .lower() in ('true', '1', 'yes')
+)
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'

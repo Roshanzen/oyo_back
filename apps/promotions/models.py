@@ -11,6 +11,14 @@ class CouponDiscountType(models.TextChoices):
 
 
 class Coupon(BaseModel):
+    vendor = models.ForeignKey(
+        'vendors.VendorProfile',
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='coupons',
+        help_text="Null for global platform coupons; set for merchant-owned coupons"
+    )
     code = models.CharField(max_length=40, unique=True, db_index=True)
     description = models.CharField(max_length=255, blank=True)
     discount_type = models.CharField(
@@ -147,6 +155,49 @@ class HeroBanner(models.Model):
 
     def __str__(self):
         return f"HeroBanner #{self.id} - {self.alt_text} (Order: {self.display_order}, Active: {self.is_active})"
+
+
+class VendorCampaignRequest(BaseModel):
+    """
+    Vendor requests for featured product spotlight, festival offers, or promotional storefront banners.
+    """
+    class RequestType(models.TextChoices):
+        FEATURED_PRODUCT = 'FEATURED_PRODUCT', 'Featured Product Request'
+        PROMOTIONAL_BANNER = 'PROMOTIONAL_BANNER', 'Promotional Banner Request'
+        FESTIVAL_OFFER = 'FESTIVAL_OFFER', 'Festival Offer'
+
+    vendor = models.ForeignKey(
+        'vendors.VendorProfile',
+        on_delete=models.CASCADE,
+        related_name='campaign_requests'
+    )
+    request_type = models.CharField(
+        max_length=30,
+        choices=RequestType.choices,
+        default=RequestType.FEATURED_PRODUCT,
+        db_index=True
+    )
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True)
+    product = models.ForeignKey(
+        'catalogue.Product',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='campaign_requests'
+    )
+    banner_image_url = models.CharField(max_length=500, blank=True)
+    discount_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('0.00'))
+    starts_at = models.DateTimeField(null=True, blank=True)
+    ends_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, default='PENDING', db_index=True)
+    admin_notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.title} ({self.request_type}) - {self.status}"
 
 
 

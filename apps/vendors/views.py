@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from rest_framework import status, permissions, generics, viewsets, filters
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes, OpenApiResponse
 from apps.common.pagination import StandardResultsSetPagination
-from apps.common.permissions import IsVendor, IsSuperAdmin
+from apps.common.permissions import IsVendor, IsSuperAdmin, IsOperationsAdmin
 from .models import VendorProfile, VendorDocument, VendorStatus
 from .services import VendorDashboardService
 from .serializers import (
@@ -29,6 +29,17 @@ class PublicVendorListView(generics.ListAPIView):
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ['business_name', 'store_description', 'business_category']
     ordering_fields = ['business_name', 'created_at']
+
+    def get_queryset(self):
+        from apps.common.distance import order_queryset_by_coords, parse_request_coords
+
+        qs = super().get_queryset()
+        ordering = self.request.query_params.get('ordering', '')
+        cust_lat, cust_lng = parse_request_coords(self.request)
+        if (not ordering or ordering == 'nearest') and cust_lat is not None and cust_lng is not None:
+            coord_rows = qs.values_list('id', 'stores__latitude', 'stores__longitude')
+            return order_queryset_by_coords(qs, coord_rows, cust_lat, cust_lng)
+        return qs
 
 
 class VendorProfileView(generics.RetrieveUpdateAPIView):
@@ -131,13 +142,14 @@ class AdminVendorKYCListView(generics.ListAPIView):
     List vendors with KYC documents for administrative review.
     """
     serializer_class = VendorProfileSerializer
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsSuperAdmin | IsOperationsAdmin]
 
     def get_queryset(self):
         if getattr(self, 'swagger_fake_view', False):
             return VendorProfile.objects.none()
         from apps.accounts.models import UserRole
-        if self.request.user.role not in [UserRole.SUPER_ADMIN, UserRole.OPERATIONS_ADMIN]:
+        user = self.request.user
+        if not (user.is_superuser or user.role in [UserRole.SUPER_ADMIN, UserRole.OPERATIONS_ADMIN]):
             return VendorProfile.objects.none()
         status_filter = self.request.query_params.get('status', 'PENDING')
         return VendorProfile.objects.filter(status=status_filter).prefetch_related('documents')
@@ -147,7 +159,7 @@ class AdminVendorVerifyView(APIView):
     """
     Super Admin endpoint to approve or reject a vendor's KYC registration.
     """
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [IsSuperAdmin | IsOperationsAdmin]
 
     @extend_schema(
         summary="Admin: Verify Vendor KYC",
@@ -160,7 +172,7 @@ class AdminVendorVerifyView(APIView):
         from apps.audit.services import AuditService
         from apps.audit.models import AuditAction
 
-        if request.user.role not in [UserRole.SUPER_ADMIN, UserRole.OPERATIONS_ADMIN]:
+        if not (request.user.is_superuser or request.user.role in [UserRole.SUPER_ADMIN, UserRole.OPERATIONS_ADMIN]):
             return Response({'error': 'Unauthorized'}, status=status.HTTP_403_FORBIDDEN)
 
         try:

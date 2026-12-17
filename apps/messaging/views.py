@@ -5,6 +5,7 @@ from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.exceptions import PermissionDenied, NotFound, ValidationError
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 
@@ -296,9 +297,10 @@ class ConversationDetailView(APIView):
 class ConversationMessagesView(APIView):
     """
     GET: Retrieve paginated messages for a conversation.
-    POST: Send a new message into the conversation.
+    POST: Send a new message (text and/or image/document attachment) into the conversation.
     """
     permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
 
     def get_conversation_and_role(self, pk, user):
         conversation = Conversation.objects.filter(id=pk, is_deleted=False).select_related('customer', 'vendor').first()
@@ -341,21 +343,51 @@ class ConversationMessagesView(APIView):
 
         serializer = MessageCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        content = serializer.validated_data['content']
-        attachment_url = serializer.validated_data.get('attachment_url', '')
+        content = (serializer.validated_data.get('content') or '').strip()
+        attachment_url = (serializer.validated_data.get('attachment_url') or '').strip()
+        attachment_name = (serializer.validated_data.get('attachment_name') or '').strip()
+        attachment_type = (serializer.validated_data.get('attachment_type') or '').strip()
+
+        uploaded_file = request.FILES.get('file') or request.FILES.get('attachment')
+        if uploaded_file is not None:
+            from apps.common.media_views import extract_upload_buffer, save_uploaded_asset
+            buffer, filename, mime_type, extract_err = extract_upload_buffer(request)
+            if extract_err:
+                code, msg_text = extract_err
+                return Response({'success': False, 'message': msg_text, 'error': {'code': code, 'message': msg_text}}, status=status.HTTP_400_BAD_REQUEST)
+            asset, save_err = save_uploaded_asset(
+                buffer=buffer,
+                filename=filename,
+                owner=request.user,
+                entity_type='messaging',
+                allow_documents=True,
+            )
+            if save_err:
+                code, msg_text, http_status = save_err
+                return Response({'success': False, 'message': msg_text, 'error': {'code': code, 'message': msg_text}}, status=http_status)
+            attachment_url = asset.url
+            attachment_name = asset.filename or filename
+            attachment_type = asset.mime_type or mime_type or ''
+
+        if not content and not attachment_url:
+            raise ValidationError({'content': 'Message text or an image/document attachment is required.'})
+
+        preview_text = content[:100] if content else f"[Attachment] {attachment_name or 'File'}"
 
         with transaction.atomic():
             msg = Message.objects.create(
                 conversation=conversation,
                 sender=request.user,
                 sender_role=role,
-                content=content,
-                attachment_url=attachment_url
+                content=content or (f"Sent attachment: {attachment_name}" if attachment_name else "Sent an attachment"),
+                attachment_url=attachment_url,
+                attachment_name=attachment_name,
+                attachment_type=attachment_type,
             )
 
             now = timezone.now()
             conversation.last_message_at = now
-            conversation.last_message_preview = content[:100]
+            conversation.last_message_preview = preview_text
             conversation.last_message_sender_role = role
 
             if role == Message.SenderRole.CUSTOMER:

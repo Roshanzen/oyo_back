@@ -105,3 +105,74 @@ class FinancialLedgerEntry(BaseModel):
     def __str__(self):
         return f"[{self.direction}] {self.entry_type}: NPR {self.amount} - {self.description}"
 
+
+class ExpenseCategory(models.TextChoices):
+    OPERATIONAL = 'OPERATIONAL', 'Operational Expense'
+    PURCHASE = 'PURCHASE', 'Purchase / Inventory Expense'
+    MARKETING = 'MARKETING', 'Marketing & Promotions'
+    RIDER_PAYOUT = 'RIDER_PAYOUT', 'Rider Delivery Payout'
+    OTHER = 'OTHER', 'Other Expense'
+
+
+class ExpenseRecord(BaseModel):
+    """
+    Recorded platform expense (operational, inventory purchase, rider payout, marketing)
+    used in Profit & Loss and Daily Cash Flow accounting statements.
+    """
+    title = models.CharField(max_length=180)
+    category = models.CharField(
+        max_length=30,
+        choices=ExpenseCategory.choices,
+        default=ExpenseCategory.OPERATIONAL,
+        db_index=True,
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    description = models.TextField(blank=True)
+    incurred_on = models.DateField(db_index=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='recorded_expenses',
+    )
+
+    class Meta:
+        verbose_name = 'Expense Record'
+        verbose_name_plural = 'Expense Records'
+        ordering = ['-incurred_on', '-created_at']
+
+    def __str__(self):
+        return f"{self.title} [{self.category}]: NPR {self.amount}"
+
+
+class ReconciliationStatus(models.TextChoices):
+    PENDING = 'PENDING', 'Pending Matching'
+    MATCHED = 'MATCHED', 'Matched'
+    DISCREPANCY = 'DISCREPANCY', 'Discrepancy Flagged'
+
+
+class BankReconciliationEntry(BaseModel):
+    """
+    Bank statement line entries reconciled against gateway settlements / vendor payouts.
+    """
+    statement_date = models.DateField(db_index=True)
+    bank_name = models.CharField(max_length=120)
+    reference = models.CharField(max_length=150, db_index=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    status = models.CharField(
+        max_length=25,
+        choices=ReconciliationStatus.choices,
+        default=ReconciliationStatus.PENDING,
+        db_index=True,
+    )
+    notes = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        verbose_name = 'Bank Reconciliation Entry'
+        verbose_name_plural = 'Bank Reconciliation Entries'
+        ordering = ['-statement_date', '-created_at']
+
+    def __str__(self):
+        return f"{self.bank_name} ({self.reference}): NPR {self.amount} [{self.status}]"
+

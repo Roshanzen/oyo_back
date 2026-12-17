@@ -40,13 +40,118 @@ class PaymentProcessingService:
 
         gateway = PaymentGatewayFactory.get_gateway(provider)
         init_payload = gateway.initiate(payment, return_url)
+        if init_payload.get('pidx') and not payment.gateway_reference:
+            payment.gateway_reference = str(init_payload['pidx'])
+            payment.save(update_fields=['gateway_reference', 'updated_at'])
 
+        fields = init_payload.get('fields') or {}
         return {
             'payment_id': str(payment.id),
+            'order_id': str(order.id),
+            'order_number': order.order_number,
+            'method': provider,
+            'provider': provider,
+            'amount': float(payment.amount),
+            'currency': payment.currency,
             'transaction_reference': payment.transaction_reference,
+            'transaction_uuid': payment.transaction_reference,
+            'product_code': fields.get('product_code', ''),
+            'signature': fields.get('signature', ''),
+            'action_url': init_payload.get('action_url'),
+            'payment_url': init_payload.get('payment_url') or init_payload.get('action_url'),
+            'pidx': init_payload.get('pidx'),
+            'fields': fields,
+            'gateway_error': init_payload.get('gateway_error'),
             'status': payment.status,
-            'gateway_data': init_payload
+            'gateway_data': init_payload,
         }
+
+    @classmethod
+    def _release_order_reservations(cls, order: Order, reason: str = 'Payment failed/cancelled') -> int:
+        from apps.inventory.models import StockReservation
+        from apps.inventory.services import InventoryService
+
+        reservation_ids = set(
+            StockReservation.objects.filter(
+                session_id=order.order_number,
+                is_released=False,
+                is_committed=False,
+            ).values_list('id', flat=True)
+        )
+        for sub in order.suborders.all():
+            for rid in sub.items.exclude(reservation_id__isnull=True).values_list('reservation_id', flat=True):
+                reservation_ids.add(rid)
+
+        released_count = 0
+        for rid in reservation_ids:
+            try:
+                if InventoryService.release_reservation(rid):
+                    released_count += 1
+            except Exception:
+                continue
+        return released_count
+
+    @classmethod
+    def _commit_order_reservations(cls, order: Order) -> int:
+        from apps.inventory.models import StockReservation
+        from apps.inventory.services import InventoryService
+
+        reservation_ids = set(
+            StockReservation.objects.filter(
+                session_id=order.order_number,
+                is_released=False,
+                is_committed=False,
+            ).values_list('id', flat=True)
+        )
+        for sub in order.suborders.all():
+            for rid in sub.items.exclude(reservation_id__isnull=True).values_list('reservation_id', flat=True):
+                reservation_ids.add(rid)
+
+        committed = 0
+        for rid in reservation_ids:
+            try:
+                if InventoryService.commit_reservation(rid, reference_id=order.order_number, user=order.customer):
+                    committed += 1
+            except Exception:
+                continue
+        return committed
+
+    @classmethod
+    @transaction.atomic
+    def cancel_order_payment(cls, transaction_reference: str = '', order: Order = None, reason: str = 'Cancelled by user') -> Payment:
+        if transaction_reference:
+            payment = Payment.objects.select_for_update().get(transaction_reference=transaction_reference)
+        elif order is not None:
+            payment = Payment.objects.select_for_update().filter(order=order).order_by('-created_at').first()
+            if not payment:
+                payment = Payment.objects.create(
+                    order=order,
+                    provider=order.payment_method or PaymentProvider.ESEWA,
+                    status=PaymentStatus.FAILED,
+                    amount=order.grand_total,
+                    currency=order.currency,
+                    transaction_reference=f"CXL-{order.order_number}",
+                    idempotency_key=f"CXL-{order.order_number}",
+                )
+        else:
+            raise Payment.DoesNotExist()
+
+        if payment.status == PaymentStatus.SUCCESS:
+            return payment
+
+        payment.status = PaymentStatus.FAILED
+        payment.gateway_payload = {'cancelled': True, 'reason': reason}
+        payment.save(update_fields=['status', 'gateway_payload', 'updated_at'])
+
+        target_order = payment.order
+        if target_order.payment_status != 'PAID':
+            target_order.status = OrderStatus.CANCELLED
+            target_order.payment_status = 'FAILED'
+            target_order.save(update_fields=['status', 'payment_status', 'updated_at'])
+            target_order.suborders.update(status=OrderStatus.CANCELLED)
+            cls._release_order_reservations(target_order, reason=reason)
+
+        return payment
 
     @classmethod
     @transaction.atomic
@@ -69,6 +174,13 @@ class PaymentProcessingService:
             payment.status = PaymentStatus.FAILED
             payment.gateway_payload = callback_data
             payment.save(update_fields=['status', 'gateway_payload', 'updated_at'])
+            order = payment.order
+            if order.payment_status != 'PAID':
+                order.status = OrderStatus.CANCELLED
+                order.payment_status = 'FAILED'
+                order.save(update_fields=['status', 'payment_status', 'updated_at'])
+                order.suborders.update(status=OrderStatus.CANCELLED)
+                cls._release_order_reservations(order, reason=verification_result.get('error', 'Verification failed'))
             return payment
 
         verified_amount = verification_result.get('amount_verified')
@@ -76,7 +188,17 @@ class PaymentProcessingService:
             payment.status = PaymentStatus.FAILED
             payment.gateway_payload = callback_data
             payment.save(update_fields=['status', 'gateway_payload', 'updated_at'])
+            order = payment.order
+            if order.payment_status != 'PAID':
+                order.status = OrderStatus.CANCELLED
+                order.payment_status = 'FAILED'
+                order.save(update_fields=['status', 'payment_status', 'updated_at'])
+                order.suborders.update(status=OrderStatus.CANCELLED)
+                cls._release_order_reservations(order, reason='Verified amount mismatch')
             return payment
+
+        # Commit held stock reservations cleanly upon verified online payment
+        cls._commit_order_reservations(payment.order)
 
         # Mark Payment Success
         payment.status = PaymentStatus.SUCCESS

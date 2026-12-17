@@ -5,7 +5,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from drf_spectacular.utils import extend_schema
 from apps.common.permissions import IsSuperAdmin, IsFinanceAdmin
 from apps.orders.models import Order
-from apps.payments.models import Payment, FinancialLedgerEntry
+from apps.payments.models import Payment, PaymentStatus, FinancialLedgerEntry
 from apps.payments.serializers import (
     PaymentSerializer,
     InitiatePaymentSerializer,
@@ -44,7 +44,8 @@ class PaymentInitiateView(APIView):
         return Response({
             'success': True,
             'message': f"Payment session initialized for {serializer.validated_data['provider']}",
-            'data': result
+            'data': result,
+            **result,
         })
 
 
@@ -86,8 +87,23 @@ class PaymentVerifyView(APIView):
                 transaction_reference=ref,
                 callback_data=data
             )
+            is_success = payment.status == PaymentStatus.SUCCESS
+            if not is_success:
+                return Response({
+                    'success': False,
+                    'payment_status': payment.status,
+                    'transaction_reference': payment.transaction_reference,
+                    'order_id': str(payment.order_id),
+                    'order_number': payment.order.order_number,
+                    'message': 'Payment verification failed or was cancelled. Held inventory reservations have been released.',
+                    'data': PaymentSerializer(payment).data,
+                }, status=status.HTTP_400_BAD_REQUEST)
             return Response({
                 'success': True,
+                'payment_status': payment.status,
+                'transaction_reference': payment.transaction_reference,
+                'order_id': str(payment.order_id),
+                'order_number': payment.order.order_number,
                 'message': 'Payment verified and confirmed successfully.',
                 'data': PaymentSerializer(payment).data
             })
@@ -96,6 +112,44 @@ class PaymentVerifyView(APIView):
                 'success': False,
                 'error': {'code': 'NOT_FOUND', 'message': 'Payment transaction reference not found.'}
             }, status=status.HTTP_404_NOT_FOUND)
+
+
+class PaymentCancelView(APIView):
+    """Cancel an unverified gateway payment session and release held StockReservation rows."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        ref = str(request.data.get('transaction_reference') or request.data.get('transaction_uuid') or '').strip()
+        order_id = str(request.data.get('order_id') or '').strip()
+        reason = str(request.data.get('reason') or 'Cancelled by customer').strip()
+
+        order_obj = None
+        if order_id:
+            order_obj = Order.objects.filter(id=order_id, customer=request.user).first()
+            if not order_obj:
+                return Response({'success': False, 'message': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if ref:
+            payment = Payment.objects.filter(transaction_reference=ref).select_related('order').first()
+            if not payment:
+                return Response({'success': False, 'message': 'Payment transaction not found.'}, status=status.HTTP_404_NOT_FOUND)
+            if payment.order.customer_id != request.user.id:
+                return Response({'success': False, 'message': 'Forbidden.'}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            payment = PaymentProcessingService.cancel_order_payment(
+                transaction_reference=ref,
+                order=order_obj,
+                reason=reason,
+            )
+            return Response({
+                'success': True,
+                'payment_status': payment.status,
+                'order_status': payment.order.status,
+                'message': 'Payment cancelled and reserved stock released.',
+            })
+        except Payment.DoesNotExist:
+            return Response({'success': False, 'message': 'Payment transaction not found.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class AdminLedgerListView(generics.ListAPIView):

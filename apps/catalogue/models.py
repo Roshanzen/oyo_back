@@ -27,9 +27,12 @@ EDIBLE_CATEGORY_SLUGS = frozenset({
     'spices',
     'grains',
     'organic-gourmet',
+    'organic-products',
+    'organic',
     'snacks-beverages',
     'meat-seafood',
     'beverages',
+    'beverage',
     'snacks',
     'tea-coffee',
     'honey',
@@ -46,6 +49,9 @@ EDIBLE_CATEGORY_TOKENS = frozenset({
     'bakery',
     'food',
     'foods',
+    'organic',
+    'beverage',
+    'beverages',
     'produce',
     'spice',
     'spices',
@@ -57,7 +63,7 @@ EDIBLE_CATEGORY_TOKENS = frozenset({
 def is_edible_category(category) -> bool:
     """
     Return True if the category (or any ancestor category) represents an edible
-    food/grocery category eligible for the Organic product badge.
+    food/grocery category eligible for the Organic / Fresh Produce experience.
     """
     current = category
     seen_ids = set()
@@ -68,6 +74,9 @@ def is_edible_category(category) -> bool:
             break
         if cur_id is not None:
             seen_ids.add(cur_id)
+
+        if bool(getattr(current, 'is_edible', False)) or getattr(current, 'category_group', '') == 'fresh_food':
+            return True
 
         slug = (getattr(current, 'slug', '') or '').strip().lower()
         name = (getattr(current, 'name', '') or '').strip().lower()
@@ -99,6 +108,13 @@ class Category(BaseModel, SoftDeletableModel):
     icon_url = models.URLField(max_length=500, blank=True)
     image = models.ImageField(upload_to="categories/", blank=True, null=True)
     image_url = models.URLField(max_length=500, blank=True)
+    is_edible = models.BooleanField(default=False, db_index=True)
+    category_group = models.CharField(
+        max_length=32,
+        choices=[('fresh_food', 'Fresh & Edible'), ('retail', 'General Retail')],
+        default='retail',
+        db_index=True,
+    )
     is_active = models.BooleanField(default=True, db_index=True)
     ordering = models.PositiveIntegerField(default=0)
 
@@ -179,6 +195,23 @@ class Category(BaseModel, SoftDeletableModel):
             slug = f"{base_slug}-{counter}"
             counter += 1
         self.slug = slug
+
+        if self._state.adding and not self.is_edible and self.category_group != 'fresh_food':
+            slug_tokens = set(re.split(r'[\s\-_&,/]+', f"{self.slug} {self.name}".lower().strip()))
+            if (
+                (self.slug or '').lower() in EDIBLE_CATEGORY_SLUGS
+                or (self.name or '').lower() in EDIBLE_CATEGORY_SLUGS
+                or bool(slug_tokens & EDIBLE_CATEGORY_TOKENS)
+                or (self.parent_id and getattr(self.parent, 'is_edible', False))
+            ):
+                self.is_edible = True
+                self.category_group = 'fresh_food'
+
+        if self.is_edible:
+            self.category_group = 'fresh_food'
+        elif self.category_group == 'fresh_food':
+            self.is_edible = True
+
         super().save(*args, **kwargs)
 
 
@@ -277,17 +310,62 @@ class Product(BaseModel, SoftDeletableModel):
         blank=True,
         help_text='Optional product unit or variant spec e.g. kg, ml, Size M, Edition'
     )
+    origin = models.CharField(
+        max_length=150,
+        default='',
+        blank=True,
+        help_text='Product origin / country or region of origin'
+    )
+    catalog_group_key = models.CharField(
+        max_length=120,
+        blank=True,
+        db_index=True,
+        help_text='Shared catalog identifier linking identical products across multiple vendor stores'
+    )
+    meta_title = models.CharField(max_length=255, blank=True)
+    meta_description = models.TextField(blank=True)
+    video_url = models.CharField(max_length=500, blank=True, help_text='Direct or hosted product demo video URL')
+    video = models.FileField(upload_to='products/videos/', null=True, blank=True)
     is_organic = models.BooleanField(
         default=False,
         db_index=True,
         help_text='Whether the product is certified organic produce'
     )
+    unit_label = models.CharField(
+        max_length=60,
+        default='',
+        blank=True,
+        help_text='Portion or weight unit label e.g. per 1 kg, 500 g pack, 1 Plate'
+    )
+    is_veg = models.BooleanField(
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text='True for Pure Veg, False for Non-Veg, None for non-food retail'
+    )
+    prep_or_harvest_note = models.CharField(
+        max_length=120,
+        default='',
+        blank=True,
+        help_text='Freshness note e.g. Farm Fresh Today, Cooked Fresh on Order, Same-Day Harvest'
+    )
     sections = models.JSONField(
         default=list,
         blank=True,
-        help_text='Featured placement sections e.g. ["fresh_arrivals", "best_sellers"]'
+        help_text='Featured placement sections e.g. ["nearby", "trending", "new_arrivals", "hot_deals"]'
     )
+    show_in_nearby = models.BooleanField(default=True, db_index=True)
+    is_trending = models.BooleanField(default=False, db_index=True)
     is_featured = models.BooleanField(default=False, db_index=True)
+    is_best_selling = models.BooleanField(default=False, db_index=True)
+    is_new_arrival = models.BooleanField(default=True, db_index=True)
+    is_hot_deal = models.BooleanField(default=False, db_index=True)
+    categories = models.ManyToManyField(
+        Category,
+        blank=True,
+        related_name='multi_products',
+        help_text='Additional categories for multi-category assignment'
+    )
     is_returnable = models.BooleanField(default=True)
     warranty_info = models.CharField(max_length=255, blank=True)
 
@@ -353,6 +431,12 @@ class ProductVariant(BaseModel, SoftDeletableModel):
     barcode = models.CharField(max_length=100, blank=True)
     regular_price = models.DecimalField(max_digits=12, decimal_places=2)
     selling_price = models.DecimalField(max_digits=12, decimal_places=2)
+    cost_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=0.00,
+        help_text='Unit cost price used for COGS & gross profit calculations'
+    )
     attributes = models.JSONField(
         default=dict,
         blank=True,
@@ -409,6 +493,28 @@ class ProductImage(BaseModel):
 
     def __str__(self):
         return f"Image for {self.product.name}"
+
+
+class Product360Frame(BaseModel):
+    """
+    Ordered sequence of multi-angle product frames for interactive 360-degree spin viewer.
+    """
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name='frames_360'
+    )
+    image = models.ImageField(upload_to='products/360/', null=True, blank=True)
+    image_url = models.CharField(max_length=500, blank=True)
+    frame_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = 'Product 360 Frame'
+        verbose_name_plural = 'Product 360 Frames'
+        ordering = ['frame_order', 'created_at']
+
+    def __str__(self):
+        return f"360 Frame #{self.frame_order} for {self.product.name}"
 
 
 class ProductModerationLog(BaseModel):

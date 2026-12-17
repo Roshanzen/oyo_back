@@ -4,15 +4,50 @@ from apps.cart.models import Cart, CartItem
 from apps.catalogue.models import ProductVariant
 
 class CartItemSerializer(serializers.ModelSerializer):
-    product_name = serializers.CharField(source='variant.product.name', read_only=True)
-    product_slug = serializers.CharField(source='variant.product.slug', read_only=True)
-    variant_sku = serializers.CharField(source='variant.sku', read_only=True)
-    attributes = serializers.JSONField(source='variant.attributes', read_only=True)
-    vendor_id = serializers.CharField(source='variant.product.vendor.id', read_only=True)
-    vendor_name = serializers.CharField(source='variant.product.vendor.business_name', read_only=True)
-    store_name = serializers.CharField(source='variant.product.store.name', read_only=True)
+    product_name = serializers.SerializerMethodField()
+    product_slug = serializers.SerializerMethodField()
+    variant_sku = serializers.CharField(source='variant.sku', read_only=True, default='')
+    attributes = serializers.JSONField(source='variant.attributes', read_only=True, default=dict)
+    vendor_id = serializers.SerializerMethodField()
+    vendor_name = serializers.SerializerMethodField()
+    store_name = serializers.SerializerMethodField()
     unit_price = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
     total_price = serializers.DecimalField(max_digits=12, decimal_places=2, read_only=True)
+
+    def _safe_product(self, obj):
+        variant = getattr(obj, 'variant', None)
+        if not variant:
+            return None
+        try:
+            product = variant.product
+        except Exception:
+            return None
+        if product and getattr(product, 'is_deleted', False):
+            return None
+        return product
+
+    def get_product_name(self, obj):
+        p = self._safe_product(obj)
+        return p.name if p else 'Unavailable Product'
+
+    def get_product_slug(self, obj):
+        p = self._safe_product(obj)
+        return p.slug if p else ''
+
+    def get_vendor_id(self, obj):
+        p = self._safe_product(obj)
+        v = getattr(p, 'vendor', None) if p else None
+        return str(v.id) if v else ''
+
+    def get_vendor_name(self, obj):
+        p = self._safe_product(obj)
+        v = getattr(p, 'vendor', None) if p else None
+        return v.business_name if v else ''
+
+    def get_store_name(self, obj):
+        p = self._safe_product(obj)
+        st = getattr(p, 'store', None) if p else None
+        return st.name if st else ''
 
     class Meta:
         model = CartItem
@@ -42,7 +77,11 @@ class CartSerializer(serializers.ModelSerializer):
     @extend_schema_field(serializers.ListField(child=serializers.DictField()))
     def get_grouped_by_vendor(self, obj):
         groups = {}
-        for item in obj.items.select_related('variant__product__vendor', 'variant__product__store'):
+        active_items = obj.items.filter(
+            variant__isnull=False,
+            variant__product__is_deleted=False,
+        ).select_related('variant__product__vendor', 'variant__product__store')
+        for item in active_items:
             p = getattr(item.variant, 'product', None) if item.variant else None
             v = p.vendor if p else None
             v_id = str(v.id if v else 'v-local')
@@ -69,7 +108,14 @@ class CartSerializer(serializers.ModelSerializer):
         ret = super().to_representation(instance)
         items_list = []
         vendor_groups_map = {}
-        cart_items = list(instance.items.select_related('variant', 'variant__product', 'variant__product__vendor', 'variant__product__category').prefetch_related('variant__product__images'))
+        cart_items = list(
+            instance.items.filter(
+                variant__isnull=False,
+                variant__product__is_deleted=False,
+            )
+            .select_related('variant', 'variant__product', 'variant__product__vendor', 'variant__product__category')
+            .prefetch_related('variant__product__images')
+        )
 
         for it in cart_items:
             p = it.variant.product if it.variant else None

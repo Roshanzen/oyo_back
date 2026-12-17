@@ -191,6 +191,20 @@ DEFAULT_ADVERTISEMENTS = [
         "priority": 5,
         "is_active": True,
         "clicks_count": 28
+    },
+    {
+        "id": "ad-arrivals-deals-1",
+        "db_id": 6,
+        "title": "Mid-Day Fresh Harvest & Super Savers",
+        "title_ne": "ताजा फसल र महा-बचत अफर",
+        "subtitle": "Up to 30% OFF on organic vegetables, dairy, and pantry essentials delivered in 15 minutes",
+        "subtitle_ne": "अर्गानिक तरकारी, दुग्ध र दैनिक सामग्रीमा ३०% सम्म छुट — १५ मिनेटमै डेलिभरी",
+        "image_url": "/src/assets/images/promo_fresh_produce_1794407354982.jpg",
+        "destination_url": "/search?section=top_deals",
+        "placement": "homepage_between_arrivals_deals",
+        "priority": 1,
+        "is_active": True,
+        "clicks_count": 35
     }
 ]
 
@@ -673,9 +687,13 @@ class HeroBannerPublicListView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        banners = HeroBanner.objects.filter(is_active=True).order_by('display_order', '-created_at')
-        serializer = HeroBannerSerializer(banners, many=True, context={'request': request})
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        from django.db import DatabaseError
+        try:
+            banners = list(HeroBanner.objects.filter(is_active=True).order_by('display_order', '-created_at'))
+            serializer = HeroBannerSerializer(banners, many=True, context={'request': request})
+            return Response(serializer.data, status=status.HTTP_200_OK)
+        except DatabaseError:
+            return Response([], status=status.HTTP_200_OK)
 
 
 class AdminHeroBannerListCreateView(APIView):

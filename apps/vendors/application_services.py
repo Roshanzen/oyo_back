@@ -193,6 +193,8 @@ def create_seller_application(data: dict, applicant_user: User = None) -> Seller
             ward_number=str(data.get('ward_number', '')).strip(),
             complete_address=data.get('complete_address', '').strip(),
             postal_code=data.get('postal_code', '').strip(),
+            latitude=data.get('latitude'),
+            longitude=data.get('longitude'),
             registration_doc_url=data.get('registration_doc_url', ''),
             pan_vat_doc_url=data.get('pan_vat_doc_url', ''),
             logo_url=data.get('logo_url', ''),
@@ -349,7 +351,7 @@ def admin_approve_and_invite(
     User, VendorProfile(APPROVED), and verified Store so the seller can sign in right away.
     Legacy (no preset credentials): issues a single-use activation invitation token.
     """
-    has_preset_credentials = bool(application.username and application.password_hash)
+    has_preset_credentials = bool((application.username or application.email) and application.password_hash)
     clean_username = (application.username or '').strip().lower() or None
     real_email = (application.email or '').strip().lower()
     synthetic_email = f"{clean_username or application.application_number.lower()}@seller.oyopasal.local"
@@ -456,7 +458,9 @@ def admin_approve_and_invite(
                 description=application.business_description,
                 contact_email=application.business_contact_email or real_email or target_email,
                 contact_phone=app_phone,
-                address=application.complete_address,
+                address=app.complete_address if 'app' in locals() else application.complete_address,
+                latitude=application.latitude,
+                longitude=application.longitude,
                 is_active=True,
                 is_verified=has_preset_credentials,
             )
@@ -465,6 +469,12 @@ def admin_approve_and_invite(
             if app_phone and _is_placeholder_phone(store.contact_phone or ''):
                 store.contact_phone = app_phone
                 store_update_fields.append('contact_phone')
+            if application.latitude is not None and store.latitude is None:
+                store.latitude = application.latitude
+                store_update_fields.append('latitude')
+            if application.longitude is not None and store.longitude is None:
+                store.longitude = application.longitude
+                store_update_fields.append('longitude')
             if has_preset_credentials and (not store.is_verified or not store.is_active):
                 store.is_active = True
                 store.is_verified = True
@@ -748,6 +758,8 @@ def activate_vendor_account(token: str, password: str) -> dict:
                 contact_email=app.business_contact_email or app.email,
                 contact_phone=app_phone,
                 address=app.complete_address,
+                latitude=app.latitude,
+                longitude=app.longitude,
                 is_active=True,
                 is_verified=True,
             )

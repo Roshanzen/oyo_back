@@ -12,7 +12,7 @@ from drf_spectacular.utils import extend_schema
 
 from apps.accounts.models import UserRole
 from apps.vendors.models import VendorProfile, VendorStatus
-from apps.catalogue.models import Product, ProductVariant, ProductImage, Category, ProductStatus, is_edible_category
+from apps.catalogue.models import Product, ProductVariant, ProductImage, Product360Frame, Brand, Category, ProductStatus, is_edible_category
 from apps.catalogue.serializers import ProductListSerializer, ProductDetailSerializer
 from apps.orders.models import Order, VendorSubOrder, OrderItem, OrderStatus
 from apps.inventory.models import InventoryItem, StockMovement, StockMovementType
@@ -170,23 +170,55 @@ class SellerDashboardView(APIView):
         suborders = VendorSubOrder.objects.filter(vendor=vendor)
         total_orders = suborders.count()
         pending_orders = suborders.filter(
-            status__in=[
-                OrderStatus.PENDING_PAYMENT,
-                OrderStatus.CONFIRMED,
-                OrderStatus.PROCESSING,
-                OrderStatus.PACKED
-            ]
+            status__in=[OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED]
         ).count()
+        processing_orders = suborders.filter(
+            status__in=[OrderStatus.PROCESSING, OrderStatus.PACKED, OrderStatus.READY_FOR_DISPATCH, OrderStatus.SHIPPED, OrderStatus.OUT_FOR_DELIVERY]
+        ).count()
+        completed_orders = suborders.filter(status=OrderStatus.DELIVERED).count()
+        cancelled_orders = suborders.filter(status__in=[OrderStatus.CANCELLED, OrderStatus.FAILED]).count()
+
+        valid_suborders = suborders.exclude(status__in=[OrderStatus.CANCELLED, OrderStatus.FAILED])
+        today_start = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        month_start = today_start.replace(day=1)
+
+        today_sales = valid_suborders.filter(created_at__gte=today_start).aggregate(s=Sum('subtotal'))['s'] or Decimal('0.00')
+        monthly_sales = valid_suborders.filter(created_at__gte=month_start).aggregate(s=Sum('subtotal'))['s'] or Decimal('0.00')
+        total_sales = valid_suborders.aggregate(s=Sum('subtotal'))['s'] or Decimal('0.00')
 
         delivered_suborders = suborders.filter(status=OrderStatus.DELIVERED)
-        total_revenue = delivered_suborders.aggregate(rev=Sum('vendor_net_amount'))['rev'] or Decimal('0.0')
+        total_revenue = delivered_suborders.aggregate(rev=Sum('vendor_net_amount'))['rev'] or Decimal('0.00')
+        total_commission = delivered_suborders.aggregate(c=Sum('commission_amount'))['c'] or Decimal('0.00')
+
+        from apps.settlements.models import VendorSettlement, SettlementStatus, VendorWithdrawalRequest, WithdrawalStatus
+        paid_out = VendorSettlement.objects.filter(
+            vendor=vendor, status=SettlementStatus.PAID
+        ).aggregate(p=Sum('net_payout'))['p'] or Decimal('0.00')
+        requested_withdrawals = VendorWithdrawalRequest.objects.filter(
+            vendor=vendor, status__in=[WithdrawalStatus.PENDING, WithdrawalStatus.APPROVED, WithdrawalStatus.PAID]
+        ).aggregate(w=Sum('amount'))['w'] or Decimal('0.00')
+        available_balance = max(Decimal('0.00'), total_revenue - paid_out - requested_withdrawals)
+        pending_payout = VendorWithdrawalRequest.objects.filter(
+            vendor=vendor, status__in=[WithdrawalStatus.PENDING, WithdrawalStatus.APPROVED]
+        ).aggregate(w=Sum('amount'))['w'] or Decimal('0.00')
 
         stats = {
+            'today_sales': float(today_sales),
+            'monthly_sales': float(monthly_sales),
+            'total_sales': float(total_sales),
             'total_orders': total_orders,
             'pending_orders': pending_orders,
+            'processing_orders': processing_orders,
+            'completed_orders': completed_orders,
+            'cancelled_orders': cancelled_orders,
             'total_products': total_products,
             'low_stock_count': low_stock_count,
             'total_revenue': float(total_revenue),
+            'total_earnings': float(total_revenue),
+            'total_commission': float(total_commission),
+            'available_balance': float(available_balance),
+            'pending_payout': float(pending_payout),
+            'withdrawable_balance': float(available_balance),
             'currency': 'NPR'
         }
 
@@ -400,13 +432,33 @@ class SellerProductsView(APIView):
             clean_image_url = resolve_image_url(clean_image_url)
         valid_gallery_urls = [resolve_image_url(g) for g in valid_gallery_urls]
 
-        # 8. Organic Status, Sections & Description
-        is_organic = _parse_bool(request.data.get('is_organic', False)) and is_edible_category(category)
+        # 8. Organic Status, Edible Details, Placement Flags & Description
+        from apps.catalogue.placement import resolve_placement_flags, has_valid_hot_deal_discount
+
+        is_edible = is_edible_category(category)
+        is_organic = _parse_bool(request.data.get('is_organic', False)) and is_edible
+        unit_label = str(request.data.get('unit_label') or '').strip()[:60]
+        raw_is_veg = request.data.get('is_veg', None)
+        is_veg = None if (not is_edible or raw_is_veg in (None, '', 'null', 'None')) else _parse_bool(raw_is_veg)
+        prep_or_harvest_note = str(request.data.get('prep_or_harvest_note') or '').strip()[:120] if is_edible else ''
+
         description = str(request.data.get('description', '')).strip()
         short_description = description[:490] if description else name[:490]
-        sections = request.data.get('sections', [])
-        if not isinstance(sections, list):
-            sections = ['fresh_arrivals', 'best_sellers']
+
+        placement = resolve_placement_flags(dict(request.data))
+        if placement['is_hot_deal']:
+            ok_deal, err_deal = has_valid_hot_deal_discount(
+                selling_price=discounted_price,
+                regular_price=original_price,
+                variants=request.data.get('variants') if isinstance(request.data.get('variants'), list) else None,
+            )
+            if not ok_deal:
+                return Response({
+                    'success': False,
+                    'error': {'code': 'INVALID_HOT_DEAL_DISCOUNT', 'message': err_deal}
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+        sections = placement['sections']
 
         # 9. Atomic Transaction
         with transaction.atomic():
@@ -422,25 +474,69 @@ class SellerProductsView(APIView):
 
             base_slug = slugify(name) or f"prod-{uuid.uuid4().hex[:8]}"
             prod_slug = f"{base_slug}-{uuid.uuid4().hex[:6]}"
-            base_sku = f"SKU-{uuid.uuid4().hex[:8].upper()}"
+            raw_base_sku = str(request.data.get('base_sku') or request.data.get('sku') or '').strip()
+            if raw_base_sku:
+                base_sku = raw_base_sku[:90]
+                if Product.objects.filter(base_sku=base_sku).exists():
+                    base_sku = f"{base_sku[:75]}-{uuid.uuid4().hex[:6].upper()}"
+            else:
+                base_sku = f"SKU-{uuid.uuid4().hex[:8].upper()}"
 
-            is_featured = any(s in sections for s in ['best_sellers', 'trending', 'featured'])
+            brand_obj = None
+            raw_brand = str(request.data.get('brand') or request.data.get('brand_name') or '').strip()
+            if raw_brand:
+                if is_valid_uuid(raw_brand):
+                    brand_obj = Brand.objects.filter(id=raw_brand).first()
+                if not brand_obj:
+                    b_slug = slugify(raw_brand) or f"brand-{uuid.uuid4().hex[:6]}"
+                    brand_obj, _ = Brand.objects.get_or_create(slug=b_slug, defaults={'name': raw_brand[:150]})
+
+            raw_status = str(request.data.get('status') or '').strip().upper()
+            save_as_draft = _parse_bool(request.data.get('save_as_draft', False))
+            # Moderation gate: newly submitted vendor products stay Pending (SUBMITTED) until Admin approval
+            initial_prod_status = ProductStatus.DRAFT if (save_as_draft or raw_status == 'DRAFT') else ProductStatus.SUBMITTED
+
+            is_featured = placement['is_featured']
 
             product = Product.objects.create(
                 vendor=vendor,
                 store=store,
                 category=category,
+                brand=brand_obj,
                 name=name,
                 slug=prod_slug,
-                unit=unit,
+                unit=unit or unit_label[:50],
+                unit_label=unit_label or unit,
+                origin=str(request.data.get('origin') or '').strip()[:150],
+                meta_title=str(request.data.get('meta_title') or '').strip()[:255],
+                meta_description=str(request.data.get('meta_description') or '').strip(),
+                video_url=str(request.data.get('video_url') or '').strip()[:500],
                 is_organic=is_organic,
+                is_veg=is_veg,
+                prep_or_harvest_note=prep_or_harvest_note,
+                show_in_nearby=placement['show_in_nearby'],
+                is_trending=placement['is_trending'],
+                is_new_arrival=placement['is_new_arrival'],
+                is_hot_deal=placement['is_hot_deal'],
                 sections=sections,
                 description=description,
                 short_description=short_description,
-                status=ProductStatus.APPROVED,
+                status=initial_prod_status,
                 is_featured=is_featured,
                 base_sku=base_sku
             )
+
+            extra_cat_ids = request.data.get('categories') or request.data.get('category_ids') or []
+            if isinstance(extra_cat_ids, list) and extra_cat_ids:
+                valid_extra = Category.objects.filter(id__in=[c for c in extra_cat_ids if is_valid_uuid(c)], is_active=True, is_deleted=False)
+                product.categories.set(valid_extra)
+
+            frames_360_urls = request.data.get('frames_360') or request.data.get('frames_360_urls') or []
+            if isinstance(frames_360_urls, list):
+                for f_idx, f_url in enumerate(frames_360_urls[:24]):
+                    f_str = str(f_url or '').strip()
+                    if f_str and is_valid_image_url(f_str):
+                        Product360Frame.objects.create(product=product, image_url=resolve_image_url(f_str), frame_order=f_idx)
 
             warehouse = Warehouse.objects.filter(is_active=True).first()
             if not warehouse:
@@ -559,7 +655,7 @@ class SellerProductsView(APIView):
         serialized = ProductListSerializer(product, context={'request': request}).data
         return Response({
             'success': True,
-            'message': 'Product published successfully.',
+            'message': 'Product submitted for Admin approval.' if product.status == ProductStatus.SUBMITTED else 'Product saved as draft.',
             'product': serialized
         }, status=status.HTTP_201_CREATED)
 
@@ -584,6 +680,9 @@ class SellerProductDetailView(APIView):
             'success': True,
             'product': ProductDetailSerializer(product, context={'request': request}).data
         })
+
+    def patch(self, request, id):
+        return self.put(request, id)
 
     def put(self, request, id):
         vendor, err_resp = resolve_authenticated_vendor(request)
@@ -626,14 +725,85 @@ class SellerProductDetailView(APIView):
                 product.short_description = product.description[:490]
             if 'unit' in request.data:
                 product.unit = str(request.data['unit']).strip()
+            if 'origin' in request.data:
+                product.origin = str(request.data.get('origin') or '').strip()[:150]
+            if 'meta_title' in request.data:
+                product.meta_title = str(request.data.get('meta_title') or '').strip()[:255]
+            if 'meta_description' in request.data:
+                product.meta_description = str(request.data.get('meta_description') or '').strip()
+            if 'video_url' in request.data:
+                product.video_url = str(request.data.get('video_url') or '').strip()[:500]
+            if 'base_sku' in request.data or 'sku' in request.data:
+                candidate_sku = str(request.data.get('base_sku') or request.data.get('sku') or '').strip()[:100]
+                if candidate_sku and not Product.objects.filter(base_sku=candidate_sku).exclude(id=product.id).exists():
+                    product.base_sku = candidate_sku
+            if 'brand' in request.data or 'brand_name' in request.data:
+                raw_brand = str(request.data.get('brand') or request.data.get('brand_name') or '').strip()
+                if raw_brand:
+                    brand_obj = Brand.objects.filter(id=raw_brand).first() if is_valid_uuid(raw_brand) else None
+                    if not brand_obj:
+                        b_slug = slugify(raw_brand) or f"brand-{uuid.uuid4().hex[:6]}"
+                        brand_obj, _ = Brand.objects.get_or_create(slug=b_slug, defaults={'name': raw_brand[:150]})
+                    product.brand = brand_obj
+                elif raw_brand == '':
+                    product.brand = None
+            if 'status' in request.data:
+                req_status = str(request.data.get('status') or '').strip().upper()
+                if req_status in {'DRAFT', 'SUBMITTED'}:
+                    product.status = req_status
+            if 'categories' in request.data or 'category_ids' in request.data:
+                extra_cats = request.data.get('categories') or request.data.get('category_ids') or []
+                if isinstance(extra_cats, list):
+                    valid_extra = Category.objects.filter(id__in=[c for c in extra_cats if is_valid_uuid(c)], is_active=True, is_deleted=False)
+                    product.categories.set(valid_extra)
             if 'is_organic' in request.data:
                 product.is_organic = _parse_bool(request.data['is_organic'])
+            if 'unit_label' in request.data:
+                product.unit_label = str(request.data.get('unit_label') or '').strip()[:60]
+            if 'prep_or_harvest_note' in request.data:
+                product.prep_or_harvest_note = str(request.data.get('prep_or_harvest_note') or '').strip()[:120]
+            if 'is_veg' in request.data:
+                raw_is_veg = request.data.get('is_veg')
+                product.is_veg = None if raw_is_veg in (None, '', 'null', 'None') else _parse_bool(raw_is_veg)
             if not is_edible_category(product.category):
                 product.is_organic = False
-            if 'sections' in request.data and isinstance(request.data['sections'], list):
-                product.sections = request.data['sections']
-                if any(s in product.sections for s in ['best_sellers', 'trending', 'featured']):
-                    product.is_featured = True
+                product.is_veg = None
+                product.prep_or_harvest_note = ''
+
+            from apps.catalogue.placement import resolve_placement_flags, has_valid_hot_deal_discount
+            placement = resolve_placement_flags(dict(request.data), instance=product)
+            product.show_in_nearby = placement['show_in_nearby']
+            product.is_trending = placement['is_trending']
+            product.is_new_arrival = placement['is_new_arrival']
+            product.is_hot_deal = placement['is_hot_deal']
+            product.sections = placement['sections']
+            product.is_featured = placement['is_featured']
+
+            if product.is_hot_deal:
+                v_payload = request.data.get('variants') if isinstance(request.data.get('variants'), list) else None
+                raw_sp = request.data.get('discounted_price')
+                raw_rp = request.data.get('original_price')
+                sp_dec = Decimal(str(raw_sp)) if raw_sp is not None and str(raw_sp).strip() != '' else None
+                rp_dec = Decimal(str(raw_rp)) if raw_rp is not None and str(raw_rp).strip() != '' else None
+                if sp_dec is not None and rp_dec is None and product.variants.exists():
+                    first_v = product.variants.first()
+                    rp_dec = first_v.regular_price if first_v else None
+                elif rp_dec is not None and sp_dec is None and product.variants.exists():
+                    first_v = product.variants.first()
+                    sp_dec = first_v.selling_price if first_v else None
+                ok_deal, err_deal = has_valid_hot_deal_discount(
+                    selling_price=sp_dec,
+                    regular_price=rp_dec,
+                    variants=v_payload,
+                    instance=product,
+                )
+                if not ok_deal:
+                    transaction.set_rollback(True)
+                    return Response({
+                        'success': False,
+                        'error': {'code': 'INVALID_HOT_DEAL_DISCOUNT', 'message': err_deal}
+                    }, status=status.HTTP_400_BAD_REQUEST)
+
             product.save()
 
             variant = product.variants.first()
@@ -1053,7 +1223,22 @@ class SellerOrdersView(APIView):
 
         suborders = VendorSubOrder.objects.filter(vendor=vendor).select_related(
             'parent_order', 'parent_order__customer'
-        ).prefetch_related('items', 'items__variant', 'items__variant__product').order_by('-created_at')
+        ).prefetch_related('items', 'items__variant', 'items__variant__product', 'items__variant__product__images').order_by('-created_at')
+
+        status_filter = (request.query_params.get('status') or '').strip().upper()
+        if status_filter and status_filter != 'ALL':
+            if status_filter == 'PENDING':
+                suborders = suborders.filter(status__in=[OrderStatus.PENDING_PAYMENT, OrderStatus.CONFIRMED])
+            elif status_filter == 'PROCESSING':
+                suborders = suborders.filter(status__in=[OrderStatus.PROCESSING, OrderStatus.PACKED, OrderStatus.READY_FOR_DISPATCH, OrderStatus.SHIPPED, OrderStatus.OUT_FOR_DELIVERY])
+            elif status_filter == 'COMPLETED':
+                suborders = suborders.filter(status=OrderStatus.DELIVERED)
+            elif status_filter == 'CANCELLED':
+                suborders = suborders.filter(status__in=[OrderStatus.CANCELLED, OrderStatus.FAILED])
+            elif status_filter == 'REFUNDED':
+                suborders = suborders.filter(status__in=[OrderStatus.REFUND_PENDING, OrderStatus.REFUNDED, OrderStatus.RETURN_REQUESTED, OrderStatus.RETURNED])
+            else:
+                suborders = suborders.filter(status=status_filter)
 
         results = []
         for so in suborders:
@@ -1090,6 +1275,11 @@ class SellerOrdersView(APIView):
                 attrs = getattr(item.variant, 'attributes', {}) or {} if item.variant else {}
                 color_val = attrs.get('color') or attrs.get('color_name') or ''
                 size_val = attrs.get('size') or ''
+                item_img = getattr(item, 'image_url', '') or ''
+                if not item_img and prod and hasattr(prod, 'images'):
+                    p_imgs = list(prod.images.all())
+                    p_first = next((im for im in p_imgs if im.is_primary), None) or (p_imgs[0] if p_imgs else None)
+                    item_img = p_first.image_url if p_first else ''
                 items_list.append({
                     'id': str(item.id),
                     'product_name': item.product_name,
@@ -1101,6 +1291,7 @@ class SellerOrdersView(APIView):
                     'color': color_val,
                     'size': size_val,
                     'variant_name': attrs.get('name') or '',
+                    'image_url': item_img,
                 })
 
             results.append({
@@ -1111,11 +1302,16 @@ class SellerOrdersView(APIView):
                 'parent_order_status': parent.status if parent else st,
                 'subtotal': subtotal_val,
                 'total_amount': subtotal_val,
+                'commission_rate': float(so.commission_rate or 0.0),
                 'commission_amount': comm_val,
                 'net_payout': net_val,
                 'created_at': so.created_at.isoformat() if so.created_at else None,
                 'customer_name': customer_name,
                 'customer_phone': customer_phone,
+                'alternate_phone': getattr(parent, 'alternate_phone', '') if parent else '',
+                'delivery_option': getattr(parent, 'delivery_option', 'EXPRESS_12_MINS') if parent else 'EXPRESS_12_MINS',
+                'scheduled_date': parent.scheduled_date.isoformat() if (parent and getattr(parent, 'scheduled_date', None)) else None,
+                'scheduled_time_slot': getattr(parent, 'scheduled_time_slot', '') if parent else '',
                 'customer_area': customer_area,
                 'delivery_address': delivery_street,
                 'delivery_city': delivery_city,

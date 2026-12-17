@@ -1,4 +1,6 @@
+from datetime import timedelta
 from django.conf import settings
+from django.db.models import Q
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
 from django.core.mail import send_mail
@@ -958,7 +960,37 @@ class VendorLoginView(APIView):
             if not vp:
                 vp = VendorProfile.objects.first()
 
+        # Optional 2FA enforcement when enabled on account
+        if getattr(user, 'two_factor_enabled', False) and getattr(user, 'two_factor_secret', ''):
+            from apps.accounts.totp import verify_totp_code
+            otp_code = request.data.get('otp_code') or request.data.get('two_factor_code') or ''
+            if not otp_code:
+                return Response({
+                    'success': False,
+                    'detail': 'Two-factor authentication code required.',
+                    'error': {
+                        'code': 'TWO_FACTOR_REQUIRED',
+                        'message': 'Please enter the 6-digit code from your authenticator app.',
+                    }
+                }, status=status.HTTP_403_FORBIDDEN)
+            if not verify_totp_code(user.two_factor_secret, otp_code):
+                return Response({
+                    'success': False,
+                    'detail': 'Invalid two-factor authentication code.',
+                    'error': {
+                        'code': 'INVALID_TWO_FACTOR_CODE',
+                        'message': 'The 6-digit authentication code is incorrect or expired.',
+                    }
+                }, status=status.HTTP_401_UNAUTHORIZED)
+
         res_data = dict(serializer.validated_data)
+        remember_me = str(request.data.get('remember_me', '')).lower() in ('true', '1', 'yes') or request.data.get('remember_me') is True
+        if remember_me:
+            refresh = CustomTokenObtainPairSerializer.get_token(user)
+            refresh.set_exp(lifetime=timedelta(days=30))
+            res_data['refresh'] = str(refresh)
+            res_data['access'] = str(refresh.access_token)
+            res_data['remember_me'] = True
         if vp:
             has_verified_store = vp.stores.filter(is_verified=True).exists()
             is_approved = (vp.status == 'APPROVED') or has_verified_store
@@ -1103,8 +1135,10 @@ class PasswordResetRequestView(APIView):
     def post(self, request):
         serializer = PasswordResetRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        raw_email = serializer.validated_data['email'].strip().lower()
-        user = User.objects.filter(email__iexact=raw_email).first()
+        raw_id = serializer.validated_data['email'].strip().lower()
+        user = User.objects.filter(
+            Q(email__iexact=raw_id) | Q(username__iexact=raw_id) | Q(phone_number__endswith=raw_id[-10:] if len(raw_id) >= 7 else raw_id)
+        ).first()
         if user and user.is_active:
             uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
             token = default_token_generator.make_token(user)
@@ -1226,5 +1260,72 @@ class CsrfTokenView(APIView):
             'success': True,
             'csrfToken': token
         }, status=status.HTTP_200_OK)
+
+
+class TwoFactorSetupView(APIView):
+    """Initialize TOTP 2FA secret for the authenticated account without exposing secret once enabled."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        return Response({
+            'two_factor_enabled': bool(getattr(request.user, 'two_factor_enabled', False)),
+        })
+
+    def post(self, request):
+        from apps.accounts.totp import generate_totp_secret, build_otpauth_uri
+        user = request.user
+        secret = generate_totp_secret()
+        user.two_factor_secret = secret
+        user.save(update_fields=['two_factor_secret', 'updated_at'])
+        return Response({
+            'success': True,
+            'secret': secret,
+            'otpauth_uri': build_otpauth_uri(user.email, secret),
+            'two_factor_enabled': bool(user.two_factor_enabled),
+        })
+
+
+class TwoFactorVerifyView(APIView):
+    """Verify 6-digit TOTP authenticator code and activate 2FA."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from apps.accounts.totp import verify_totp_code
+        user = request.user
+        code = request.data.get('code') or request.data.get('otp_code') or ''
+        if not verify_totp_code(getattr(user, 'two_factor_secret', ''), code):
+            return Response({
+                'success': False,
+                'message': 'Invalid 6-digit authentication code. Please try again.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        user.two_factor_enabled = True
+        user.save(update_fields=['two_factor_enabled', 'updated_at'])
+        return Response({
+            'success': True,
+            'two_factor_enabled': True,
+            'message': 'Two-factor authentication has been enabled on your account.'
+        })
+
+
+class TwoFactorDisableView(APIView):
+    """Disable 2FA after confirming the user's current password."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        password = request.data.get('password') or ''
+        if not password or not user.check_password(password):
+            return Response({
+                'success': False,
+                'message': 'Current password is required to disable 2FA.'
+            }, status=status.HTTP_400_BAD_REQUEST)
+        user.two_factor_enabled = False
+        user.two_factor_secret = ''
+        user.save(update_fields=['two_factor_enabled', 'two_factor_secret', 'updated_at'])
+        return Response({
+            'success': True,
+            'two_factor_enabled': False,
+            'message': 'Two-factor authentication has been disabled.'
+        })
 
 

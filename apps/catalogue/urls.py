@@ -7,6 +7,7 @@ from apps.catalogue.views import (
     PublicProductDetailView,
     ProductAutocompleteView,
     SimilarProductsView,
+    ProductCompareStoresView,
     ProductReviewsCombinedView,
     VendorProductListCreateView,
     VendorProductDetailView,
@@ -30,6 +31,7 @@ urlpatterns = [
     path('products/autocomplete/', ProductAutocompleteView.as_view(), name='product_autocomplete'),
     path('products/<str:product_id>/reviews/', ProductReviewsCombinedView.as_view(), name='product_reviews'),
     path('products/<str:id>/similar/', SimilarProductsView.as_view(), name='product_similar'),
+    path('products/<str:slug>/compare-stores/', ProductCompareStoresView.as_view(), name='product_compare_stores'),
     path('products/<str:slug>/', PublicProductDetailView.as_view(), name='public_product_detail'),
 
     # Vendor Product Management

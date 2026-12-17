@@ -74,3 +74,47 @@ class SettlementItem(BaseModel):
     def __str__(self):
         return f"{self.sub_order.sub_order_number} in {self.settlement.settlement_number}"
 
+
+class WithdrawalStatus(models.TextChoices):
+    PENDING = 'PENDING', 'Pending Review'
+    APPROVED = 'APPROVED', 'Approved'
+    PAID = 'PAID', 'Paid'
+    REJECTED = 'REJECTED', 'Rejected'
+
+
+class VendorWithdrawalRequest(BaseModel):
+    """
+    Vendor-initiated withdrawal request validated against available cleared earnings.
+    """
+    request_number = models.CharField(max_length=60, unique=True, db_index=True)
+    vendor = models.ForeignKey(
+        VendorProfile,
+        on_delete=models.CASCADE,
+        related_name='withdrawal_requests'
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    bank_snapshot = models.JSONField(default=dict, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=WithdrawalStatus.choices,
+        default=WithdrawalStatus.PENDING,
+        db_index=True
+    )
+    reference = models.CharField(max_length=120, blank=True)
+    remarks = models.TextField(blank=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+    processed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True
+    )
+
+    class Meta:
+        verbose_name = 'Vendor Withdrawal Request'
+        verbose_name_plural = 'Vendor Withdrawal Requests'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.request_number} - {self.vendor.business_name}: NPR {self.amount} [{self.status}]"
+

@@ -229,3 +229,138 @@ class AIEngineAndForecastingTests(APITestCase):
         data = res.json()
         self.assertGreaterEqual(data['risk_score'], 25)
         self.assertIn('HIGH_TRANSACTION_VALUE_ABOVE_NPR_50K', data['risk_signals'])
+
+    def test_oyo_ai_assistant_grounding_romanized_nepali_gps_and_fallbacks(self):
+        """Verify OYO AI Assistant prioritizes nearest GPS store, matches Romanized Nepali, uses real stock/prices, and handles out-of-stock fallbacks."""
+        from unittest.mock import MagicMock, patch
+        from apps.ai.concierge_service import OYO_AI_ASSISTANT_SYSTEM_PROMPT
+
+        # Pin store GPS near Patan vs another store in Maharajgunj
+        self.store.latitude = Decimal('27.6730')
+        self.store.longitude = Decimal('85.3250')
+        self.store.save(update_fields=['latitude', 'longitude'])
+
+        near_vendor_user = User.objects.create_user(
+            email='near_dairy@oyopasal.np',
+            password='VendorPass123!',
+            role=UserRole.VENDOR_OWNER,
+            is_verified=True,
+        )
+        near_vendor = VendorProfile.objects.create(
+            user=near_vendor_user,
+            business_name='Baneshwor Fresh Dairy',
+            slug='baneshwor-fresh-dairy',
+            status=VendorStatus.APPROVED,
+        )
+        near_store = Store.objects.create(
+            vendor=near_vendor,
+            name='Baneshwor Fresh Dairy',
+            slug='baneshwor-fresh-dairy-store',
+            is_active=True,
+            is_verified=True,
+            latitude=Decimal('27.6900'),
+            longitude=Decimal('85.3420'),
+        )
+        dairy_cat = Category.objects.create(name='Dairy & Milk', slug='dairy-milk')
+        milk_prod = Product.objects.create(
+            vendor=near_vendor,
+            store=near_store,
+            category=dairy_cat,
+            name='Fresh Cow Milk 1L',
+            slug='fresh-cow-milk-1l',
+            base_sku='MILK-1L',
+            status=ProductStatus.APPROVED,
+        )
+        milk_var = ProductVariant.objects.create(
+            product=milk_prod,
+            sku='MILK-1L-VAR',
+            regular_price=Decimal('120.00'),
+            selling_price=Decimal('105.00'),
+            is_default=True,
+        )
+        InventoryItem.objects.create(
+            warehouse=self.warehouse,
+            variant=milk_var,
+            quantity_on_hand=9,
+            quantity_reserved=2,
+        )
+
+        # Out-of-stock Honey product should trigger closest alternative instead of fake stock
+        oos_prod = Product.objects.create(
+            vendor=near_vendor,
+            store=near_store,
+            category=dairy_cat,
+            name='Wild Forest Honey',
+            slug='wild-forest-honey',
+            base_sku='HONEY-OOS',
+            status=ProductStatus.APPROVED,
+        )
+        oos_var = ProductVariant.objects.create(
+            product=oos_prod,
+            sku='HONEY-OOS-VAR',
+            regular_price=Decimal('900.00'),
+            selling_price=Decimal('850.00'),
+            is_default=True,
+        )
+        InventoryItem.objects.create(
+            warehouse=self.warehouse,
+            variant=oos_var,
+            quantity_on_hand=0,
+            quantity_reserved=0,
+        )
+
+        # 1. Romanized Nepali query with pinned GPS near Baneshwor -> real Rs. 105, real stock 7, store ETA & conversion ask
+        res = self.client.post(
+            '/api/v1/chat/',
+            {
+                'messages': [{'role': 'user', 'content': 'sasto dudh kata cha?'}],
+                'userLocation': {'latitude': 27.6910, 'longitude': 85.3410, 'area': 'New Baneshwor'},
+                'language': 'en',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK, res.content)
+        body = res.json()
+        self.assertGreaterEqual(len(body['recommendedOffers']), 1)
+        self.assertLessEqual(len(body['recommendedOffers']), 4)
+        top = body['recommendedOffers'][0]
+        self.assertEqual(top['name'], 'Fresh Cow Milk 1L')
+        self.assertEqual(top['price'], 105.0)
+        self.assertEqual(top['stock'], 7)
+        self.assertLess(top['distance_km'], 1.0)
+        self.assertIn('cart', body['reply'].lower())
+        self.assertIn('compare', body['reply'].lower())
+
+        # 2. Out-of-stock query suggests closest in-stock alternative in same category
+        oos_res = self.client.post(
+            '/api/v1/assistant/chat/',
+            {
+                'message': 'wild forest honey',
+                'location': {'latitude': 27.6910, 'longitude': 85.3410, 'area': 'New Baneshwor'},
+            },
+            format='json',
+        )
+        self.assertEqual(oos_res.status_code, status.HTTP_200_OK, oos_res.content)
+        oos_data = oos_res.json()['data']
+        self.assertIn('out of stock', oos_data['message'].lower())
+        self.assertTrue(any(p['name'] == 'Fresh Cow Milk 1L' for p in oos_data['products']))
+
+        # 3. OpenAI path sends OYO_AI_ASSISTANT_SYSTEM_PROMPT and live DB JSON context
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = MagicMock(
+            choices=[MagicMock(message=MagicMock(content='Grounded OpenAI reply: Rs. 105 Milk'))]
+        )
+        with patch('apps.ai.concierge_service.is_openai_configured', return_value=True), patch(
+            'apps.ai.concierge_service.get_openai_client', return_value=mock_client
+        ):
+            ai_res = self.client.post(
+                '/api/v1/chat/',
+                {'messages': [{'role': 'user', 'content': 'milk'}]},
+                format='json',
+            )
+        self.assertEqual(ai_res.status_code, status.HTTP_200_OK)
+        self.assertIn('Grounded OpenAI reply', ai_res.json()['reply'])
+        sent_messages = mock_client.chat.completions.create.call_args.kwargs['messages']
+        self.assertEqual(sent_messages[0]['content'], OYO_AI_ASSISTANT_SYSTEM_PROMPT)
+        # Never guesses personal address when unprovided
+        self.assertEqual(ai_res.json()['assignedLocation']['area'], '')

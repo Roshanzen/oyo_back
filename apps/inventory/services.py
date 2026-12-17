@@ -184,3 +184,19 @@ class InventoryService:
 
         return count
 
+    @classmethod
+    def release_expired_reservations_if_due(cls, min_interval_seconds: int = 60) -> int:
+        """
+        Throttled synchronous sweep of expired stock reservations for shared-hosting
+        environments running without Celery Beat.
+        """
+        from django.core.cache import cache
+
+        cache_key = 'inventory:last_reservation_sweep'
+        try:
+            if not cache.add(cache_key, '1', timeout=min_interval_seconds):
+                return 0
+        except Exception:
+            pass
+        return cls.release_expired_reservations()
+

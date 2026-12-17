@@ -16,6 +16,9 @@ from apps.accounts.views import (
     PasswordResetConfirmView,
     AccountActivationView,
     CsrfTokenView,
+    TwoFactorSetupView,
+    TwoFactorVerifyView,
+    TwoFactorDisableView,
 )
 
 app_name = 'accounts'
@@ -40,5 +43,8 @@ urlpatterns = [
     path('password-reset/', PasswordResetRequestView.as_view(), name='password_reset_request'),
     path('password-reset-confirm/', PasswordResetConfirmView.as_view(), name='password_reset_confirm'),
     path('activate/', AccountActivationView.as_view(), name='account_activation'),
+    path('2fa/setup/', TwoFactorSetupView.as_view(), name='two_factor_setup'),
+    path('2fa/verify/', TwoFactorVerifyView.as_view(), name='two_factor_verify'),
+    path('2fa/disable/', TwoFactorDisableView.as_view(), name='two_factor_disable'),
 ]
 

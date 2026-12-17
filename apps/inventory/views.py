@@ -1,4 +1,5 @@
 from rest_framework import generics, status, filters
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -64,6 +65,20 @@ class VendorInventoryListView(generics.ListCreateAPIView):
     @extend_schema(summary="Create Inventory Record for Variant")
     def post(self, request, *args, **kwargs):
         return super().post(request, *args, **kwargs)
+
+    def perform_create(self, serializer):
+        user = self.request.user
+        if not (user.is_superuser or user.role in ['SUPER_ADMIN', 'OPERATIONS_ADMIN']):
+            vendor_profile = getattr(user, 'vendor_profile', None)
+            if not vendor_profile:
+                raise PermissionDenied("Only vendor owners or administrators can create inventory records.")
+            variant = serializer.validated_data.get('variant')
+            warehouse = serializer.validated_data.get('warehouse')
+            if variant and variant.product.vendor_id != vendor_profile.id:
+                raise PermissionDenied("You cannot manage inventory for another vendor's product.")
+            if warehouse and warehouse.vendor_id not in (None, vendor_profile.id):
+                raise PermissionDenied("You cannot assign inventory to another vendor's private warehouse.")
+        serializer.save()
 
 
 class VendorInventoryDetailView(generics.RetrieveUpdateAPIView):

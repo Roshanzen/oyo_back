@@ -121,31 +121,40 @@ class VendorDashboardService:
 
     @classmethod
     def get_sales_trends(cls, vendor: VendorProfile, days: int = 30) -> list:
-        since_date = timezone.now().date() - timedelta(days=days)
-        trends = (
+        since_dt = timezone.now() - timedelta(days=days)
+        rows = (
             VendorSubOrder.objects.filter(
                 vendor=vendor,
-                created_at__date__gte=since_date
+                created_at__gte=since_dt
             )
             .exclude(status=OrderStatus.CANCELLED)
-            .annotate(order_date=TruncDate('created_at'))
-            .values('order_date')
-            .annotate(
-                gross_sales=Sum('subtotal'),
-                net_earnings=Sum('vendor_net_amount'),
-                order_count=Count('id')
-            )
-            .order_by('order_date')
+            .values('created_at', 'subtotal', 'vendor_net_amount')
+            .order_by('created_at')
         )
+
+        buckets = {}
+        for row in rows:
+            local_day = timezone.localtime(row['created_at']).date()
+            day_key = str(local_day)
+            if day_key not in buckets:
+                buckets[day_key] = {
+                    'date': day_key,
+                    'gross_sales': Decimal('0.00'),
+                    'net_earnings': Decimal('0.00'),
+                    'order_count': 0,
+                }
+            buckets[day_key]['gross_sales'] += row['subtotal'] or Decimal('0.00')
+            buckets[day_key]['net_earnings'] += row['vendor_net_amount'] or Decimal('0.00')
+            buckets[day_key]['order_count'] += 1
 
         return [
             {
-                'date': str(row['order_date']),
-                'gross_sales': str(row['gross_sales'] or Decimal('0.00')),
-                'net_earnings': str(row['net_earnings'] or Decimal('0.00')),
-                'order_count': row['order_count']
+                'date': b['date'],
+                'gross_sales': str(b['gross_sales']),
+                'net_earnings': str(b['net_earnings']),
+                'order_count': b['order_count'],
             }
-            for row in trends
+            for b in sorted(buckets.values(), key=lambda x: x['date'])
         ]
 
     @classmethod

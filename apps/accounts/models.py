@@ -71,6 +71,8 @@ class User(AbstractBaseUser, PermissionsMixin, BaseModel):
     is_active = models.BooleanField('Active Status', default=True)
     is_staff = models.BooleanField('Staff Status', default=False)
     avatar_url = models.URLField('Avatar URL', max_length=500, blank=True, null=True)
+    two_factor_enabled = models.BooleanField('Two-Factor Authentication Enabled', default=False)
+    two_factor_secret = models.CharField('2FA TOTP Secret', max_length=64, blank=True, default='')
 
     objects = UserManager()
 

@@ -16,7 +16,7 @@ class IsFinanceAdmin(permissions.BasePermission):
         return bool(
             request.user and
             request.user.is_authenticated and
-            request.user.role in ['SUPER_ADMIN', 'FINANCE_ADMIN']
+            (request.user.is_superuser or request.user.role in ['SUPER_ADMIN', 'FINANCE_ADMIN'])
         )
 
 
@@ -26,7 +26,7 @@ class IsOperationsAdmin(permissions.BasePermission):
         return bool(
             request.user and
             request.user.is_authenticated and
-            request.user.role in ['SUPER_ADMIN', 'OPERATIONS_ADMIN']
+            (request.user.is_superuser or request.user.role in ['SUPER_ADMIN', 'OPERATIONS_ADMIN'])
         )
 
 
@@ -36,7 +36,7 @@ class IsSupportAdmin(permissions.BasePermission):
         return bool(
             request.user and
             request.user.is_authenticated and
-            request.user.role in ['SUPER_ADMIN', 'SUPPORT_ADMIN']
+            (request.user.is_superuser or request.user.role in ['SUPER_ADMIN', 'SUPPORT_ADMIN'])
         )
 
 

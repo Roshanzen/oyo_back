@@ -95,13 +95,17 @@ class WishlistListView(APIView):
         from .models import WishlistItem
 
         if user:
-            items = WishlistItem.objects.filter(user=user)
+            items = WishlistItem.objects.filter(user=user, product__is_deleted=False)
         elif session_key:
-            items = WishlistItem.objects.filter(session_key=session_key)
+            items = WishlistItem.objects.filter(session_key=session_key, product__is_deleted=False)
         else:
             items = WishlistItem.objects.none()
 
-        products = [item.product for item in items.select_related('product', 'product__category', 'product__vendor', 'product__store')]
+        products = [
+            item.product
+            for item in items.select_related('product', 'product__category', 'product__vendor', 'product__store')
+            if item.product_id
+        ]
         serialized = ProductListSerializer(products, many=True, context={'request': request}).data
         return Response({
             'count': len(serialized),

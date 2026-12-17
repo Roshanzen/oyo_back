@@ -97,8 +97,10 @@ class Message(BaseModel, SoftDeletableModel):
         default=SenderRole.CUSTOMER,
         db_index=True
     )
-    content = models.TextField()
-    attachment_url = models.URLField(max_length=500, blank=True, null=True)
+    content = models.TextField(blank=True, default='')
+    attachment_url = models.CharField(max_length=500, blank=True, default='')
+    attachment_name = models.CharField(max_length=255, blank=True, default='')
+    attachment_type = models.CharField(max_length=60, blank=True, default='')
     
     is_read = models.BooleanField(default=False, db_index=True)
     read_at = models.DateTimeField(null=True, blank=True)

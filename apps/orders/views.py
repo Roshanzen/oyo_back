@@ -147,6 +147,9 @@ class CustomerCheckoutView(APIView):
                 delivery_option=serializer.validated_data.get('delivery_option', 'EXPRESS_12_MINS'),
                 coupon_code=serializer.validated_data.get('coupon_code'),
                 delivery_phone=normalized_phone,
+                alternate_phone=serializer.validated_data.get('alternate_phone', ''),
+                scheduled_date=serializer.validated_data.get('scheduled_date'),
+                scheduled_time_slot=serializer.validated_data.get('scheduled_time_slot', ''),
             )
             if idempotency_key:
                 from django.core.cache import cache
@@ -299,21 +302,47 @@ class CustomerOrderRefundView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, id):
-        from apps.refunds.models import RefundRequest
-        from decimal import Decimal
-        order = Order.objects.filter(id=id, customer=request.user).first()
+        from decimal import Decimal, InvalidOperation
+        from apps.refunds.models import Refund, RefundStatus
+
+        if is_valid_uuid(id):
+            order = Order.objects.filter(id=id, customer=request.user).first()
+        else:
+            order = Order.objects.filter(order_number=id, customer=request.user).first()
         if not order:
             return Response({'success': False, 'message': 'Order not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        reason = request.data.get('reason', 'Customer requested return/refund.')
-        amount = Decimal(str(request.data.get('amount', order.grand_total)))
+        reason = str(request.data.get('reason') or 'Customer requested return/refund.').strip() or 'Customer requested return/refund.'
+        raw_amount = request.data.get('amount')
+        try:
+            amount = Decimal(str(order.grand_total if raw_amount in (None, '') else raw_amount))
+        except (InvalidOperation, ValueError):
+            return Response({'success': False, 'message': 'Invalid refund amount.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        refund = RefundRequest.objects.create(
+        if amount <= 0 or amount > order.grand_total:
+            return Response(
+                {'success': False, 'message': 'Refund amount must be positive and cannot exceed order total.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if Refund.objects.filter(order=order, status=RefundStatus.PENDING).exists():
+            return Response(
+                {'success': False, 'message': 'A pending refund request already exists for this order.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        sub_order_id = request.data.get('sub_order_id') or request.data.get('sub_order')
+        sub_order = None
+        if sub_order_id and is_valid_uuid(sub_order_id):
+            sub_order = order.suborders.filter(id=sub_order_id).first()
+
+        refund = Refund.objects.create(
             order=order,
+            sub_order=sub_order,
             customer=request.user,
-            requested_amount=amount,
+            amount=amount,
             reason=reason,
-            status='PENDING'
+            status=RefundStatus.PENDING,
         )
 
         return Response({
@@ -321,10 +350,11 @@ class CustomerOrderRefundView(APIView):
             'message': 'Refund request submitted successfully.',
             'refund': {
                 'id': str(refund.id),
-                'amount': float(refund.requested_amount),
+                'refund_number': refund.refund_number,
+                'amount': float(refund.amount),
                 'status': refund.status,
-                'reason': refund.reason
-            }
+                'reason': refund.reason,
+            },
         }, status=status.HTTP_201_CREATED)
 
 

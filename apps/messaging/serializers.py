@@ -19,6 +19,7 @@ class MessageSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'conversation_id', 'sender_id', 'sender_name',
             'sender_role', 'content', 'attachment_url',
+            'attachment_name', 'attachment_type',
             'is_read', 'read_at', 'created_at', 'is_mine'
         ]
         read_only_fields = ['id', 'conversation_id', 'sender_id', 'sender_role', 'is_read', 'read_at', 'created_at']
@@ -41,19 +42,18 @@ class MessageSerializer(serializers.ModelSerializer):
 
 
 class MessageCreateSerializer(serializers.ModelSerializer):
-    """Validation serializer for sending a message."""
-    content = serializers.CharField(max_length=2000, min_length=1, trim_whitespace=True)
-    attachment_url = serializers.URLField(max_length=500, required=False, allow_blank=True, allow_null=True)
+    """Validation serializer for sending a message with optional image/document attachment."""
+    content = serializers.CharField(max_length=2000, required=False, allow_blank=True, default='', trim_whitespace=True)
+    attachment_url = serializers.CharField(max_length=500, required=False, allow_blank=True, allow_null=True)
+    attachment_name = serializers.CharField(max_length=255, required=False, allow_blank=True, default='')
+    attachment_type = serializers.CharField(max_length=60, required=False, allow_blank=True, default='')
 
     class Meta:
         model = Message
-        fields = ['content', 'attachment_url']
+        fields = ['content', 'attachment_url', 'attachment_name', 'attachment_type']
 
     def validate_content(self, value):
-        val = value.strip()
-        if not val:
-            raise serializers.ValidationError("Message content cannot be blank.")
-        return val
+        return (value or '').strip()
 
 
 class InitiateConversationSerializer(serializers.Serializer):

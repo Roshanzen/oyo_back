@@ -1,0 +1,24 @@
+# Python / Django artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.log
+
+# Environments & secrets
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases
+*.sqlite3
+db.sqlite3
+
+# Generated media, protected docs & collected static
+media/
+private_media/
+staticfiles/
+
+# Archives & local dumps
+*.zip
+*.sql

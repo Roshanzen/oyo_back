@@ -26,6 +26,17 @@ class PublicStoreListView(generics.ListAPIView):
     search_fields = ['name', 'description', 'vendor__business_name']
     ordering_fields = ['name', 'created_at']
 
+    def get_queryset(self):
+        from apps.common.distance import order_queryset_by_coords, parse_request_coords
+
+        qs = super().get_queryset()
+        ordering = self.request.query_params.get('ordering', '')
+        cust_lat, cust_lng = parse_request_coords(self.request)
+        if (not ordering or ordering == 'nearest') and cust_lat is not None and cust_lng is not None:
+            coord_rows = qs.values_list('id', 'latitude', 'longitude')
+            return order_queryset_by_coords(qs, coord_rows, cust_lat, cust_lng)
+        return qs
+
     @extend_schema(summary="List Active Marketplace Stores")
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)

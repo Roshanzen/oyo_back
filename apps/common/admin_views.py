@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.audit.models import AuditAction, AuditLog
-from apps.catalogue.models import Product, ProductModerationLog, ProductStatus
+from apps.catalogue.models import Brand, Category, Product, ProductImage, ProductModerationLog, ProductStatus, ProductVariant
 from apps.common.models import PlatformSetting
 from apps.common.permissions import (
     IsFinanceOrSuperAdmin,
@@ -58,10 +58,10 @@ DEFAULT_PLATFORM_SETTINGS = {
     'store_support': {
         'value': {
             'brandName': 'OyoPasal',
-            'tagline': '10–15 MIN DELIVERY',
-            'email': 'oyopasal@gmail.com',
-            'phone': '+977 9818638565',
-            'address': 'New Baneshwor, Kathmandu, Nepal',
+            'tagline': 'Delivered in Minutes',
+            'email': 'support@oyopasal.com',
+            'phone': '9843118830',
+            'address': 'Kathmandu, Nepal',
             'hours': '6:00 AM – 11:00 PM Daily',
         },
         'description': 'Storefront branding and support contact info',
@@ -118,21 +118,34 @@ def _serialize_admin_product(product: Product) -> dict:
         ProductStatus.REJECTED: 'rejected',
         ProductStatus.SUSPENDED: 'rejected',
     }
+    brand_name = product.brand.name if getattr(product, 'brand', None) else ''
     return {
         'id': str(product.id),
         'externalKey': product.base_sku,
+        'base_sku': product.base_sku,
         'slug': product.slug,
         'name': product.name,
+        'brand': brand_name,
+        'origin': product.origin or '',
+        'description': product.description or '',
         'category': product.category.name if getattr(product, 'category', None) else '',
+        'category_slug': product.category.slug if getattr(product, 'category', None) else '',
         'price': price,
         'originalPrice': orig_price,
+        'costPrice': float(active_var.cost_price or 0) if active_var else 0.0,
         'discountPercent': discount_pct,
         'unit': product.unit or 'piece',
         'inStock': stock_count > 0,
         'stockCount': stock_count,
         'lowStockThreshold': low_stock_threshold,
+        'vendorId': str(product.vendor_id) if product.vendor_id else None,
+        'storeId': str(product.store_id) if product.store_id else None,
         'vendorName': store_name or 'Local Store',
         'image': image_url,
+        'gallery': [img.image_url for img in images if getattr(img, 'image_url', None)],
+        'isFeatured': bool(product.is_featured),
+        'isBestSelling': bool(getattr(product, 'is_best_selling', False)),
+        'isNewArrival': bool(getattr(product, 'is_new_arrival', False)),
         'approvalStatus': approval_map.get(st_upper, 'pending'),
         'isActive': st_upper == ProductStatus.APPROVED,
         'status': st_upper,
@@ -231,13 +244,16 @@ def _serialize_admin_setting(row: PlatformSetting) -> dict:
 
 
 class AdminProductsConsoleView(APIView):
-    """GET /api/v1/admin/products/ — List all marketplace products for moderation."""
+    """
+    GET /api/v1/admin/products/ — List all marketplace products (filter by store, vendor, status, search).
+    POST /api/v1/admin/products/ — Create a product directly from Admin Console.
+    """
     permission_classes = [IsPlatformAdmin]
 
     def get(self, request):
         qs = (
             Product.objects.all()
-            .select_related('category', 'vendor', 'store')
+            .select_related('category', 'vendor', 'store', 'brand')
             .prefetch_related('variants__inventory_records', 'images')
             .order_by('-created_at')
         )
@@ -248,9 +264,139 @@ class AdminProductsConsoleView(APIView):
                 | Q(category__name__icontains=search)
                 | Q(vendor__business_name__icontains=search)
                 | Q(store__name__icontains=search)
+                | Q(base_sku__icontains=search)
             )
-        results = [_serialize_admin_product(p) for p in qs[:200]]
+        store_id = (request.query_params.get('store_id') or '').strip()
+        if store_id and store_id != 'ALL' and is_valid_uuid(store_id):
+            qs = qs.filter(store_id=store_id)
+        vendor_id = (request.query_params.get('vendor_id') or '').strip()
+        if vendor_id and vendor_id != 'ALL' and is_valid_uuid(vendor_id):
+            qs = qs.filter(vendor_id=vendor_id)
+        status_param = (request.query_params.get('status') or '').strip().upper()
+        if status_param and status_param != 'ALL':
+            if status_param == 'PENDING':
+                qs = qs.filter(status__in=[ProductStatus.SUBMITTED, ProductStatus.DRAFT])
+            elif status_param in ProductStatus.values:
+                qs = qs.filter(status=status_param)
+
+        results = [_serialize_admin_product(p) for p in qs[:300]]
         return Response({'count': len(results), 'results': results}, status=status.HTTP_200_OK)
+
+    def post(self, request):
+        from apps.inventory.models import InventoryItem
+        from apps.stores.models import Store
+        from apps.warehouse.models import Warehouse
+
+        data = request.data or {}
+        name = str(data.get('name') or '').strip()
+        if not name:
+            return Response({'success': False, 'message': 'Product name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        cat_key = str(data.get('category_slug') or data.get('category') or '').strip()
+        category = (
+            Category.objects.filter(slug=cat_key, is_deleted=False).first()
+            or Category.objects.filter(name__iexact=cat_key, is_deleted=False).first()
+            or Category.objects.filter(is_active=True, is_deleted=False).first()
+        )
+        if not category:
+            return Response({'success': False, 'message': 'Valid category is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        vendor = None
+        store = None
+        store_id = str(data.get('store_id') or '').strip()
+        vendor_id = str(data.get('vendor_id') or '').strip()
+        if store_id and is_valid_uuid(store_id):
+            store = Store.objects.select_related('vendor').filter(id=store_id).first()
+            if store:
+                vendor = store.vendor
+        if not vendor and vendor_id and is_valid_uuid(vendor_id):
+            vendor = VendorProfile.objects.filter(id=vendor_id).first()
+            if vendor:
+                store = vendor.stores.first()
+        if not vendor:
+            vendor = VendorProfile.objects.first()
+            store = vendor.stores.first() if vendor else None
+        if not vendor:
+            return Response({'success': False, 'message': 'No vendor available to own product.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            selling_price = Decimal(str(data.get('price') or data.get('selling_price') or '0'))
+            original_price = Decimal(str(data.get('original_price') or selling_price))
+            cost_price = Decimal(str(data.get('cost_price') or '0'))
+        except Exception:
+            return Response({'success': False, 'message': 'Invalid price values.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if selling_price <= Decimal('0'):
+            return Response({'success': False, 'message': 'Selling price must be positive.'}, status=status.HTTP_400_BAD_REQUEST)
+        if original_price < selling_price:
+            original_price = selling_price
+
+        stock_qty = max(0, int(data.get('stock') or data.get('stock_count') or 0))
+        brand_name = str(data.get('brand') or '').strip()
+        brand_obj = None
+        if brand_name:
+            brand_obj, _ = Brand.objects.get_or_create(
+                slug=slugify(brand_name) or f"brand-{uuid.uuid4().hex[:6]}",
+                defaults={'name': brand_name},
+            )
+
+        base_sku = str(data.get('base_sku') or data.get('sku') or '').strip() or f"ADM-{uuid.uuid4().hex[:8].upper()}"
+        if Product.objects.filter(base_sku=base_sku).exists():
+            base_sku = f"{base_sku[:40]}-{uuid.uuid4().hex[:4].upper()}"
+
+        status_val = str(data.get('status') or ProductStatus.APPROVED).strip().upper()
+        if status_val not in ProductStatus.values:
+            status_val = ProductStatus.APPROVED
+
+        with transaction.atomic():
+            product = Product.objects.create(
+                vendor=vendor,
+                store=store,
+                category=category,
+                brand=brand_obj,
+                name=name[:255],
+                slug=f"{slugify(name) or 'item'}-{uuid.uuid4().hex[:6]}",
+                base_sku=base_sku,
+                unit=str(data.get('unit') or 'piece')[:50],
+                origin=str(data.get('origin') or '')[:150],
+                description=str(data.get('description') or ''),
+                short_description=str(data.get('description') or name)[:490],
+                is_featured=bool(data.get('is_featured', False)),
+                is_best_selling=bool(data.get('is_best_selling', False)),
+                is_new_arrival=bool(data.get('is_new_arrival', False)),
+                status=status_val,
+                moderated_by=request.user,
+                moderated_at=timezone.now(),
+            )
+            variant = ProductVariant.objects.create(
+                product=product,
+                sku=f"{base_sku}-STD",
+                regular_price=original_price,
+                selling_price=selling_price,
+                cost_price=cost_price,
+                is_default=True,
+                is_active=True,
+            )
+            warehouse = Warehouse.objects.filter(vendor=vendor).first() or Warehouse.objects.first()
+            if not warehouse:
+                warehouse = Warehouse.objects.create(
+                    vendor=vendor,
+                    name=f"{vendor.business_name} Warehouse",
+                    code=f"WH-{uuid.uuid4().hex[:6].upper()}",
+                    city='Kathmandu',
+                )
+            InventoryItem.objects.create(
+                variant=variant,
+                warehouse=warehouse,
+                quantity_on_hand=stock_qty,
+                reorder_threshold=5,
+            )
+            img_url = str(data.get('image_url') or '').strip()
+            if img_url:
+                ProductImage.objects.create(product=product, image_url=img_url, is_primary=True, sort_order=0)
+
+        product = Product.objects.select_related('category', 'vendor', 'store', 'brand').prefetch_related('variants__inventory_records', 'images').get(id=product.id)
+        return Response({'success': True, 'product': _serialize_admin_product(product)}, status=status.HTTP_201_CREATED)
 
 
 class AdminProductModerationConsoleView(APIView):
@@ -565,8 +711,58 @@ class AdminUsersConsoleView(APIView):
 
 
 class AdminUserDetailConsoleView(APIView):
-    """PATCH /api/v1/admin/users/<id>/ — Toggle active status or update user role."""
+    """GET/PATCH /api/v1/admin/users/<id>/ — Inspect user details or update status/role."""
     permission_classes = [IsPlatformAdmin]
+
+    def get(self, request, pk):
+        if not is_valid_uuid(pk):
+            return Response({'success': False, 'message': 'Invalid user id.'}, status=status.HTTP_404_NOT_FOUND)
+        user = User.objects.filter(id=pk).first()
+        if not user:
+            return Response({'success': False, 'message': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        orders = Order.objects.filter(customer=user).order_by('-created_at')[:25]
+        addresses = list(user.addresses.all()[:10]) if hasattr(user, 'addresses') else []
+        tickets = SupportTicket.objects.filter(user=user).order_by('-created_at')[:10]
+
+        return Response({
+            'success': True,
+            'user': {
+                'id': str(user.id),
+                'uid': str(user.id),
+                'email': user.email,
+                'username': getattr(user, 'username', ''),
+                'full_name': _user_display_name(user, user.email),
+                'phone': user.phone_number or '',
+                'role': str(user.role or 'CUSTOMER').lower(),
+                'is_active': bool(user.is_active),
+                'is_verified': bool(user.is_verified),
+                'created_at': user.created_at.isoformat() if user.created_at else None,
+            },
+            'orders': [
+                {
+                    'id': str(o.id),
+                    'order_number': o.order_number,
+                    'status': o.status,
+                    'payment_status': o.payment_status,
+                    'grand_total': float(o.grand_total or 0),
+                    'created_at': o.created_at.isoformat() if o.created_at else None,
+                }
+                for o in orders
+            ],
+            'addresses': [
+                {
+                    'id': str(a.id),
+                    'title': getattr(a, 'title', ''),
+                    'street': getattr(a, 'street', ''),
+                    'area': getattr(a, 'area', ''),
+                    'city': getattr(a, 'city', ''),
+                    'recipient_phone': getattr(a, 'recipient_phone', ''),
+                }
+                for a in addresses
+            ],
+            'tickets': [_serialize_admin_ticket(t) for t in tickets],
+        }, status=status.HTTP_200_OK)
 
     def patch(self, request, pk):
         if not is_valid_uuid(pk):

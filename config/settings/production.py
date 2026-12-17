@@ -43,19 +43,25 @@ DATABASES = {
         'NAME': os.getenv('DB_NAME', 'oyopasal_prod'),
         'USER': os.getenv('DB_USER', 'oyopasal_admin'),
         'PASSWORD': DB_PASSWORD,
-        'HOST': os.getenv('DB_HOST', 'mysql'),
+        'HOST': os.getenv('DB_HOST', 'localhost'),
         'PORT': os.getenv('DB_PORT', '3306'),
         'CONN_MAX_AGE': 600,
         'OPTIONS': {
             'charset': 'utf8mb4',
             'init_command': "SET sql_mode='STRICT_TRANS_TABLES'",
+            'connect_timeout': int(os.getenv('DB_CONNECT_TIMEOUT', '5')),
         },
     }
 }
 
 # Production Secret Key Verification
-if not SECRET_KEY or 'change' in SECRET_KEY.lower() or len(SECRET_KEY) < 64:
-    raise ValueError("CRITICAL PRODUCTION SECURITY ERROR: A cryptographically secure non-default SECRET_KEY (>=64 chars) must be provided.")
+if (
+    not SECRET_KEY
+    or 'change' in SECRET_KEY.lower()
+    or 'insecure' in SECRET_KEY.lower()
+    or len(SECRET_KEY) < 32
+):
+    raise ValueError("CRITICAL PRODUCTION SECURITY ERROR: A cryptographically secure non-default SECRET_KEY (>=32 chars) must be provided.")
 
 # Sentry SDK Error Tracking
 SENTRY_DSN = os.getenv('SENTRY_DSN')

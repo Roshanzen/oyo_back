@@ -14,7 +14,7 @@ from apps.stores.models import Store
 from apps.catalogue.models import Product, ProductStatus
 from apps.inventory.models import InventoryItem
 from apps.orders.models import Order, VendorSubOrder, OrderItem, OrderStatus
-from apps.payments.models import Payment, PaymentStatus, FinancialLedgerEntry
+from apps.payments.models import Payment, PaymentStatus, FinancialLedgerEntry, ExpenseRecord
 from apps.commissions.models import CommissionRecord
 from apps.settlements.models import VendorSettlement, SettlementStatus
 from apps.refunds.models import Refund, RefundStatus
@@ -153,31 +153,41 @@ class AnalyticsService:
 
     @classmethod
     def get_sales_trends(cls, days: int = 30) -> list:
-        """Returns daily aggregated sales, GMV, and order volumes for timeseries charts."""
-        since_date = timezone.now().date() - timedelta(days=days)
-        trends = (
-            Order.objects.filter(created_at__date__gte=since_date)
+        """Returns daily aggregated sales, GMV, and order volumes without relying on DB timezone tables."""
+        since_dt = timezone.now() - timedelta(days=days)
+        rows = (
+            Order.objects.filter(created_at__gte=since_dt)
             .exclude(status=OrderStatus.CANCELLED)
-            .annotate(order_date=TruncDate('created_at'))
-            .values('order_date')
-            .annotate(
-                gmv=Sum('grand_total'),
-                subtotal=Sum('subtotal'),
-                tax=Sum('tax_total'),
-                order_count=Count('id')
-            )
-            .order_by('order_date')
+            .values('created_at', 'grand_total', 'subtotal', 'tax_total')
+            .order_by('created_at')
         )
+
+        buckets = {}
+        for row in rows:
+            local_day = timezone.localtime(row['created_at']).date()
+            day_key = str(local_day)
+            if day_key not in buckets:
+                buckets[day_key] = {
+                    'date': day_key,
+                    'gmv': Decimal('0.00'),
+                    'subtotal': Decimal('0.00'),
+                    'tax': Decimal('0.00'),
+                    'order_count': 0,
+                }
+            buckets[day_key]['gmv'] += row['grand_total'] or Decimal('0.00')
+            buckets[day_key]['subtotal'] += row['subtotal'] or Decimal('0.00')
+            buckets[day_key]['tax'] += row['tax_total'] or Decimal('0.00')
+            buckets[day_key]['order_count'] += 1
 
         return [
             {
-                'date': str(row['order_date']),
-                'gmv': str(row['gmv'] or Decimal('0.00')),
-                'subtotal': str(row['subtotal'] or Decimal('0.00')),
-                'tax': str(row['tax'] or Decimal('0.00')),
-                'order_count': row['order_count']
+                'date': b['date'],
+                'gmv': str(b['gmv']),
+                'subtotal': str(b['subtotal']),
+                'tax': str(b['tax']),
+                'order_count': b['order_count'],
             }
-            for row in trends
+            for b in sorted(buckets.values(), key=lambda x: x['date'])
         ]
 
     @classmethod
@@ -329,6 +339,67 @@ class AnalyticsService:
             status__in=[RefundStatus.PENDING, RefundStatus.APPROVED]
         ).count()
 
+        # Phase 6 KPIs: AOV, COGS, Gross & Net Profit, Sales Growth %, Top Vendors
+        valid_count = valid_orders.count()
+        average_order_value = round(total_gmv / Decimal(valid_count), 2) if valid_count > 0 else Decimal('0.00')
+
+        cogs_total = Decimal('0.00')
+        for item_qty, item_cost in (
+            OrderItem.objects.filter(sub_order__parent_order__in=valid_orders)
+            .values_list('quantity', 'variant__cost_price')
+        ):
+            cogs_total += Decimal(str(item_qty or 0)) * Decimal(str(item_cost or 0))
+
+        delivery_revenue = valid_orders.aggregate(d=Sum('delivery_total'))['d'] or Decimal('0.00')
+        expenses_qs = ExpenseRecord.objects.all()
+        if date_from:
+            expenses_qs = expenses_qs.filter(incurred_on__gte=date_from)
+        if date_to:
+            expenses_qs = expenses_qs.filter(incurred_on__lte=date_to)
+        total_expenses = expenses_qs.aggregate(e=Sum('amount'))['e'] or Decimal('0.00')
+
+        gross_profit = round(total_gmv - total_refunds - cogs_total, 2)
+        net_profit = round(platform_commission + delivery_revenue - total_expenses, 2)
+
+        # Sales Growth Percentage (last 30d vs preceding 30d, or filtered span vs prior span)
+        if date_from and date_to:
+            span_days = max(1, (date_to - date_from).days + 1)
+            prev_to = date_from - timedelta(days=1)
+            prev_from = prev_to - timedelta(days=span_days - 1)
+            p_start, p_end = cls._build_date_bounds(date_from=prev_from, date_to=prev_to)
+            prev_sales = (
+                Order.objects.exclude(status=OrderStatus.CANCELLED)
+                .filter(created_at__gte=p_start, created_at__lt=p_end)
+                .aggregate(tot=Sum('grand_total'))['tot']
+                or Decimal('0.00')
+            )
+            cur_sales = total_gmv
+        else:
+            now_dt = timezone.now()
+            cur_start = now_dt - timedelta(days=30)
+            prev_start = now_dt - timedelta(days=60)
+            cur_sales = (
+                Order.objects.exclude(status=OrderStatus.CANCELLED)
+                .filter(created_at__gte=cur_start)
+                .aggregate(tot=Sum('grand_total'))['tot']
+                or Decimal('0.00')
+            )
+            prev_sales = (
+                Order.objects.exclude(status=OrderStatus.CANCELLED)
+                .filter(created_at__gte=prev_start, created_at__lt=cur_start)
+                .aggregate(tot=Sum('grand_total'))['tot']
+                or Decimal('0.00')
+            )
+
+        if prev_sales > Decimal('0.00'):
+            sales_growth_percentage = float(round(((cur_sales - prev_sales) / prev_sales) * Decimal('100.00'), 1))
+        elif cur_sales > Decimal('0.00'):
+            sales_growth_percentage = 100.0
+        else:
+            sales_growth_percentage = 0.0
+
+        top_performing_vendors = cls.get_top_performing_vendors(limit=5)
+
         # Support Tickets
         open_support_tickets = SupportTicket.objects.filter(
             status__in=[TicketStatus.OPEN, TicketStatus.IN_PROGRESS]
@@ -429,12 +500,17 @@ class AnalyticsService:
                 'total_products': total_products,
                 'pending_products': pending_products,
                 'platform_commission': float(platform_commission),
+                'average_order_value': float(average_order_value),
+                'gross_profit': float(gross_profit),
+                'net_profit': float(net_profit),
+                'sales_growth_percentage': sales_growth_percentage,
                 'total_refunds': float(total_refunds),
                 'pending_refunds': pending_refunds,
                 'open_support_tickets': open_support_tickets,
                 'low_stock_products': low_stock_products,
                 'delivery_agent_stats': delivery_agent_stats,
             },
+            'top_performing_vendors': top_performing_vendors,
             'revenue_series': revenue_series,
             'recent_orders': recent_orders,
             'recent_applications': recent_applications,
