@@ -25,12 +25,21 @@ class OrderItemSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         ret = super().to_representation(instance)
         attrs = instance.attributes_snapshot or {}
-        ret['color'] = attrs.get('color') or attrs.get('color_name') or ''
+        if not attrs and getattr(instance, 'variant', None):
+            attrs = getattr(instance.variant, 'attributes', None) or {}
+        ret['attributes_snapshot'] = attrs
+        ret['attributes'] = attrs
+        ret['color'] = attrs.get('color') or attrs.get('color_name') or attrs.get('Color') or ''
         ret['color_code'] = attrs.get('color_code') or attrs.get('color_value') or ''
-        ret['size'] = attrs.get('size') or ''
+        ret['size'] = attrs.get('size') or attrs.get('Size') or ''
+        ret['weight'] = attrs.get('weight') or attrs.get('Weight') or (getattr(instance.variant, 'weight', '') if getattr(instance, 'variant', None) else '') or ''
         ret['variant_name'] = attrs.get('name') or ''
         ret['product_name'] = instance.product_title_snapshot or instance.product_name or ''
         img_url = getattr(instance, 'image_url', '') or ''
+        if not img_url and getattr(instance, 'variant', None):
+            v_img = getattr(instance.variant, 'image_url', '') or attrs.get('image_url') or ''
+            if v_img:
+                img_url = v_img
         if not img_url and getattr(instance, 'variant', None) and getattr(instance.variant, 'product', None):
             prod_imgs = list(instance.variant.product.images.all())
             first_img = next((img for img in prod_imgs if img.is_primary), None) or (prod_imgs[0] if prod_imgs else None)
@@ -170,25 +179,33 @@ def build_milestones_for_status(status_str, timeline_entries=None, created_at=No
     return steps
 
 
-def build_order_items_by_vendor(instance):
+def build_order_items_by_vendor(instance, restrict_vendor=None):
     """
     Build items_by_vendor array matching the React frontend Order contract.
-    Groups items by their fulfilling vendor/store and attaches product images & pricing.
+    Groups items by their fulfilling vendor/store and attaches product images, variant details & pricing.
     """
     items_by_vendor = []
     suborders = getattr(instance, 'suborders', None)
     if not suborders:
         return items_by_vendor
 
-    for sub in suborders.select_related('vendor', 'store').prefetch_related(
+    qs = suborders.select_related('vendor', 'store').prefetch_related(
         'items', 'items__variant', 'items__variant__product', 'items__variant__product__images', 'timeline'
-    ).all():
+    )
+    if restrict_vendor is not None:
+        qs = qs.filter(vendor=restrict_vendor)
+
+    for sub in qs.all():
         v = getattr(sub, 'vendor', None)
         st = getattr(sub, 'store', None)
         v_items = []
         for item in sub.items.all():
-            prod = getattr(item.variant, 'product', None) if getattr(item, 'variant', None) else None
+            variant = getattr(item, 'variant', None)
+            prod = getattr(variant, 'product', None) if variant else None
+            attrs = getattr(item, 'attributes_snapshot', None) or (getattr(variant, 'attributes', None) if variant else None) or {}
             img_url = getattr(item, 'image_url', '') or ''
+            if not img_url and variant:
+                img_url = getattr(variant, 'image_url', '') or attrs.get('image_url') or ''
             if not img_url and prod and hasattr(prod, 'images'):
                 prod_imgs = list(prod.images.all())
                 first_img = next((img for img in prod_imgs if img.is_primary), None) or (prod_imgs[0] if prod_imgs else None)
@@ -199,7 +216,15 @@ def build_order_items_by_vendor(instance):
             v_items.append({
                 'id': str(item.id),
                 'product_id': str(prod.id) if prod else '',
-                'product_name': item.product_name,
+                'product_slug': getattr(prod, 'slug', '') if prod else '',
+                'variant_id': str(variant.id) if variant else '',
+                'variant_sku': getattr(item, 'variant_sku', '') or (getattr(variant, 'sku', '') if variant else ''),
+                'variant_name': attrs.get('name') or '',
+                'attributes': attrs,
+                'color': attrs.get('color') or attrs.get('color_name') or attrs.get('Color') or '',
+                'size': attrs.get('size') or attrs.get('Size') or '',
+                'weight': attrs.get('weight') or attrs.get('Weight') or (getattr(variant, 'weight', '') if variant else '') or '',
+                'product_name': item.product_title_snapshot or item.product_name,
                 'unit': unit_str,
                 'quantity': item.quantity,
                 'unit_price': u_price,
@@ -291,12 +316,34 @@ class OrderDetailSerializer(serializers.ModelSerializer):
             'lng': float(lng_val) if lng_val is not None else 0.0,
         }
 
+        # Determine tenant restriction when vendor inspects an order
+        request = self.context.get('request')
+        req_user = getattr(request, 'user', None)
+        is_admin_user = bool(
+            req_user
+            and (
+                getattr(req_user, 'is_staff', False)
+                or str(getattr(req_user, 'role', '')).upper() in ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']
+            )
+        )
+        restrict_vendor = None
+        if req_user and not is_admin_user and instance.customer_id != getattr(req_user, 'id', None):
+            if hasattr(req_user, 'vendor_profile'):
+                restrict_vendor = req_user.vendor_profile
+                if isinstance(ret.get('suborders'), list):
+                    ret['suborders'] = [
+                        s for s in ret['suborders']
+                        if instance.suborders.filter(id=s.get('id'), vendor=restrict_vendor).exists()
+                    ]
+
         # Build items_by_vendor matching frontend Order interface
-        ret['items_by_vendor'] = build_order_items_by_vendor(instance)
+        ret['items_by_vendor'] = build_order_items_by_vendor(instance, restrict_vendor=restrict_vendor)
 
         # Collect timeline entries and timestamps across order and suborders
         order_timeline = list(instance.timeline.all()) if hasattr(instance, 'timeline') else []
         suborders = list(instance.suborders.all()) if hasattr(instance, 'suborders') else []
+        if restrict_vendor is not None:
+            suborders = [s for s in suborders if s.vendor_id == restrict_vendor.id]
         for s in suborders:
             if hasattr(s, 'timeline'):
                 order_timeline.extend(list(s.timeline.all()))
@@ -321,12 +368,17 @@ class OrderDetailSerializer(serializers.ModelSerializer):
             delivered_at=delivered_at
         )
 
+        delivery_fee_val = float(instance.delivery_total or 0)
+        if delivery_fee_val == 0.0 and suborders:
+            delivery_fee_val = round(sum(float(getattr(s, 'delivery_fee', 0) or 0) for s in suborders), 2)
+        tax_total_val = float(getattr(instance, 'tax_total', 0) or 0)
+
         ret['total_amount'] = float(instance.grand_total or 0)
         ret['grand_total'] = float(instance.grand_total or 0)
         ret['subtotal'] = float(instance.subtotal or 0)
-        ret['delivery_fee'] = 0.0
-        ret['delivery_total'] = 0.0
-        ret['tax_total'] = 0.0
+        ret['delivery_fee'] = delivery_fee_val
+        ret['delivery_total'] = delivery_fee_val
+        ret['tax_total'] = tax_total_val
         ret['handling_fee'] = 0.0
         ret['coupon_discount'] = float(instance.discount_total or 0)
         ret['estimated_delivery_mins'] = 12

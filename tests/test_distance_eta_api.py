@@ -190,3 +190,51 @@ class TestDynamicDistanceAndEtaApi(APITestCase):
         self.assertEqual(offers[self.store_near.slug]['delivery_time'], expected_near['delivery_time'])
         self.assertIsNone(offers[self.store_nocoord.slug]['distance_km'])
         self.assertIsNone(offers[self.store_nocoord.slug]['delivery_time'])
+
+    def test_products_popularity_ordering_page_size_50_and_invalid_coords_safe(self):
+        # Include numeric attribute in variant and missing brand/images
+        numeric_var_prod = Product.objects.create(
+            vendor=self.store_nocoord.vendor,
+            store=self.store_nocoord,
+            category=self.cat,
+            name='Numeric Size Shoe',
+            slug='numeric-size-shoe',
+            base_sku='SHOE-NUM-42',
+            status=ProductStatus.APPROVED,
+        )
+        ProductVariant.objects.create(
+            product=numeric_var_prod,
+            sku='SHOE-42-VAR',
+            regular_price=Decimal('1500.00'),
+            selling_price=Decimal('1200.00'),
+            attributes={'size': 42, 'color': 'Black'},
+            is_default=True,
+            is_active=True,
+        )
+
+        # Exact failing query signature from production/storefront
+        resp = self.client.get(
+            '/api/v1/products/?page_size=50&ordering=popularity&lat=27.670679127575298&lng=85.35844693725895'
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        rows = resp.data.get('results', resp.data)
+        self.assertGreaterEqual(len(rows), 4)
+        by_slug = {r['slug']: r for r in rows}
+        self.assertIn('numeric-size-shoe', by_slug)
+        self.assertIsNone(by_slug['numeric-size-shoe']['distance_km'])
+        self.assertIsNotNone(by_slug[self.prod_near.slug]['distance_km'])
+
+        # Combined M2M/category filter + popularity + price ordering + invalid coords
+        for query in [
+            f'/api/v1/products/?category={self.cat.slug}&page_size=50&ordering=popularity&lat=27.6706&lng=85.3584',
+            '/api/v1/products/?page_size=50&ordering=popularity&lat=not-a-float&lng=nan',
+            '/api/v1/products/?page_size=50&ordering=nearest&lat=999&lng=-999',
+            '/api/v1/products/?page_size=50&ordering=price_asc&lat=27.6706&lng=85.3584',
+            '/api/v1/products/?page_size=50&ordering=price_desc&lat=27.6706&lng=85.3584',
+            '/api/v1/products/?page_size=50&ordering=unknown_field',
+        ]:
+            r = self.client.get(query)
+            self.assertEqual(r.status_code, status.HTTP_200_OK, f"Failed for {query}: {getattr(r, 'content', '')}")
+
+        # Antipodal float precision guard in Haversine
+        self.assertIsNotNone(compute_road_distance_and_eta(0.0, 0.0, 0.0, 180.0))

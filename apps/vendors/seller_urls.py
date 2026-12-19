@@ -11,6 +11,7 @@ from apps.vendors.seller_views import (
     SellerToggleStockView,
     SellerRestockView,
     SellerOrdersView,
+    SellerOrderDetailView,
     SellerOrderStatusView,
     SellerStoreView,
     SellerReviewsView,
@@ -23,6 +24,9 @@ from apps.vendors.seller_phase5_views import (
     SellerEarningsWithdrawalsView,
     SellerFinancialStatementExportView,
     SellerCustomersCRMView,
+    SellerCustomersExportView,
+    SellerCustomersImportView,
+    SellerCustomersImportTemplateView,
     SellerMarketingView,
 )
 from apps.vendors.application_views import (
@@ -72,6 +76,7 @@ urlpatterns = [
     path('products/<str:id>/toggle-stock/', SellerToggleStockView.as_view(), name='product_toggle_stock'),
     path('products/<str:id>/restock/', SellerRestockView.as_view(), name='product_restock'),
     path('orders/', SellerOrdersView.as_view(), name='orders'),
+    path('orders/<str:fulfillment_id>/', SellerOrderDetailView.as_view(), name='order_detail'),
     path('orders/<str:fulfillment_id>/status/', SellerOrderStatusView.as_view(), name='order_status'),
     path('orders/<str:order_id>/tracking/', OrderDeliveryTrackingView.as_view(), name='order_tracking'),
     path('store/', SellerStoreView.as_view(), name='store'),
@@ -83,5 +88,8 @@ urlpatterns = [
     path('bank-details/', SellerEarningsWithdrawalsView.as_view(), name='bank_details'),
     path('statements/export/', SellerFinancialStatementExportView.as_view(), name='statements_export'),
     path('customers/', SellerCustomersCRMView.as_view(), name='customers_crm'),
+    path('customers/export/', SellerCustomersExportView.as_view(), name='customers_export'),
+    path('customers/import/', SellerCustomersImportView.as_view(), name='customers_import'),
+    path('customers/import-template/', SellerCustomersImportTemplateView.as_view(), name='customers_import_template'),
     path('marketing/', SellerMarketingView.as_view(), name='marketing'),
 ]

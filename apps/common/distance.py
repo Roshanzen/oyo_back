@@ -22,8 +22,21 @@ def calculate_haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -
         * math.cos(math.radians(lat2))
         * math.sin(d_lng / 2) ** 2
     )
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    a = max(0.0, min(1.0, a))
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
     return r * c
+
+
+def _safe_coord_float(val: Any, min_bound: float, max_bound: float) -> Optional[float]:
+    if val is None or val == '':
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < min_bound or num > max_bound:
+        return None
+    return num
 
 
 def compute_road_distance_and_eta(
@@ -33,9 +46,13 @@ def compute_road_distance_and_eta(
     store_lng: Optional[float],
 ) -> Optional[Dict[str, Any]]:
     """Compute road-adjusted distance (km) and delivery ETA (mins) from customer & store coords."""
-    if cust_lat is None or cust_lng is None or store_lat is None or store_lng is None:
+    c_lat = _safe_coord_float(cust_lat, -90.0, 90.0)
+    c_lng = _safe_coord_float(cust_lng, -180.0, 180.0)
+    s_lat = _safe_coord_float(store_lat, -90.0, 90.0)
+    s_lng = _safe_coord_float(store_lng, -180.0, 180.0)
+    if c_lat is None or c_lng is None or s_lat is None or s_lng is None:
         return None
-    raw_km = calculate_haversine_km(float(cust_lat), float(cust_lng), float(store_lat), float(store_lng))
+    raw_km = calculate_haversine_km(c_lat, c_lng, s_lat, s_lng)
     road_km_exact = raw_km * ROAD_ROUTING_MULTIPLIER
     transit_mins = math.ceil((road_km_exact / AVG_RIDER_SPEED_KMH) * 60)
     min_mins = max(12, BASE_PREP_MINS + transit_mins)
@@ -77,17 +94,15 @@ def order_queryset_by_coords(queryset, coord_rows, cust_lat: Optional[float], cu
 
 def parse_request_coords(request) -> Tuple[Optional[float], Optional[float]]:
     """Extract numeric (lat, lng) from DRF/Django request query params if both valid."""
-    if not request or not hasattr(request, 'query_params'):
+    if not request:
         return None, None
-    raw_lat = request.query_params.get('lat')
-    raw_lng = request.query_params.get('lng')
-    if raw_lat in (None, '') or raw_lng in (None, ''):
+    params = getattr(request, 'query_params', None)
+    if params is None:
+        params = getattr(request, 'GET', None)
+    if not params:
         return None, None
-    try:
-        lat = float(raw_lat)
-        lng = float(raw_lng)
-        if not (math.isfinite(lat) and math.isfinite(lng)):
-            return None, None
-        return lat, lng
-    except (TypeError, ValueError):
+    lat = _safe_coord_float(params.get('lat'), -90.0, 90.0)
+    lng = _safe_coord_float(params.get('lng'), -180.0, 180.0)
+    if lat is None or lng is None:
         return None, None
+    return lat, lng

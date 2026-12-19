@@ -17,7 +17,7 @@ class VendorProfileSerializer(serializers.ModelSerializer):
         model = VendorProfile
         fields = (
             'id', 'business_name', 'slug', 'pan_vat_number', 'registration_number',
-            'business_category', 'store_description', 'status', 'rejection_reason',
+            'business_category', 'store_description', 'recovery_email', 'status', 'rejection_reason',
             'commission_rate_override', 'bank_name', 'bank_account_name',
             'bank_account_number', 'bank_branch', 'logo_url', 'banner_url',
             'documents', 'store', 'stores', 'created_at', 'updated_at'

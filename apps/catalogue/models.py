@@ -366,6 +366,23 @@ class Product(BaseModel, SoftDeletableModel):
         related_name='multi_products',
         help_text='Additional categories for multi-category assignment'
     )
+    product_type = models.CharField(
+        max_length=20,
+        choices=[('SIMPLE', 'Simple Product'), ('VARIABLE', 'Variable Product')],
+        default='SIMPLE',
+        db_index=True,
+        help_text='Simple single-variant product or variable multi-attribute product'
+    )
+    variation_attributes = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='Configured variation attributes e.g. [{"name": "Size", "values": ["S", "M"]}]'
+    )
+    specifications = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='Dynamic technical/product specifications list e.g. [{"label": "Material", "value": "Cotton"}]'
+    )
     is_returnable = models.BooleanField(default=True)
     warranty_info = models.CharField(max_length=255, blank=True)
 
@@ -441,6 +458,18 @@ class ProductVariant(BaseModel, SoftDeletableModel):
         default=dict,
         blank=True,
         help_text='Attributes key-value dictionary e.g. {"color": "Midnight Blue", "size": "L"}'
+    )
+    weight = models.CharField(
+        max_length=60,
+        blank=True,
+        default='',
+        help_text='Variant weight or capacity label e.g. 500 g, 1 L'
+    )
+    image_url = models.CharField(
+        max_length=500,
+        blank=True,
+        default='',
+        help_text='Variant-specific product image URL'
     )
     is_default = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True, db_index=True)

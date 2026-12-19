@@ -88,37 +88,47 @@ class PublicCategoryListView(generics.ListCreateAPIView):
         queryset = self.filter_queryset(self.get_queryset())
         categories = list(queryset)
 
-        # Batch compute dynamic product counts across root categories and subcategories in 1 query
+        # Batch compute dynamic product counts across FK + M2M categories without double-counting
         cat_map = {c.id: c.get_descendant_ids() for c in categories}
         all_cat_ids = set()
         for ids in cat_map.values():
             all_cat_ids.update(ids)
 
-        counts = (
+        prod_cat_pairs = (
             Product.objects.filter(
-                category_id__in=all_cat_ids,
+                Q(category_id__in=all_cat_ids) | Q(categories__id__in=all_cat_ids),
                 is_deleted=False,
                 status=ProductStatus.APPROVED,
-                store__is_active=True
+                store__is_active=True,
             )
-            .values('category_id')
-            .annotate(total=Count('id'))
+            .values_list('id', 'category_id', 'categories__id')
         )
-        cat_count_lookup = {item['category_id']: item['total'] for item in counts}
+        cat_prod_sets = {}
+        for pid, primary_cid, extra_cid in prod_cat_pairs:
+            if primary_cid in all_cat_ids:
+                cat_prod_sets.setdefault(primary_cid, set()).add(pid)
+            if extra_cid in all_cat_ids:
+                cat_prod_sets.setdefault(extra_cid, set()).add(pid)
+
+        def _count_for(ids):
+            seen_pids = set()
+            for cid in ids:
+                seen_pids.update(cat_prod_sets.get(cid, ()))
+            return len(seen_pids)
 
         for c in categories:
-            c.product_count = sum(cat_count_lookup.get(cid, 0) for cid in cat_map.get(c.id, []))
+            c.product_count = _count_for(cat_map.get(c.id, []))
             c.item_count = c.product_count
             subcategories = getattr(c, '_prefetched_objects_cache', {}).get('subcategories', [])
             for sub in subcategories:
                 grandchildren = getattr(sub, '_prefetched_objects_cache', {}).get('subcategories', [])
-                sub_total = cat_count_lookup.get(sub.id, 0)
+                sub_ids = [sub.id]
                 for gc in grandchildren:
-                    gc.product_count = cat_count_lookup.get(gc.id, 0)
+                    gc.product_count = len(cat_prod_sets.get(gc.id, ()))
                     gc.item_count = gc.product_count
-                    sub_total += gc.product_count
-                sub.product_count = sub_total
-                sub.item_count = sub_total
+                    sub_ids.append(gc.id)
+                sub.product_count = _count_for(sub_ids)
+                sub.item_count = sub.product_count
 
         serializer = self.get_serializer(categories, many=True, context={'request': request})
         return Response(serializer.data)
@@ -249,9 +259,9 @@ class PublicProductListView(generics.ListAPIView):
     """
     serializer_class = ProductListSerializer
     permission_classes = [AllowAny]
-    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter]
     search_fields = ['name', 'short_description', 'description', 'base_sku', 'brand__name', 'category__name']
-    ordering_fields = ['created_at', 'name']
+    ordering_fields = ['created_at', 'name', 'popularity', 'price_asc', 'price_desc', 'nearest']
 
     def get_queryset(self):
         qs = Product.objects.filter(
@@ -259,7 +269,7 @@ class PublicProductListView(generics.ListAPIView):
             store__is_active=True,
             vendor__status='APPROVED'
         ).select_related('category', 'brand', 'vendor', 'store').prefetch_related(
-            'variants', 'variants__images', 'variants__inventory_records', 'images'
+            'categories', 'variants', 'variants__images', 'variants__inventory_records', 'images', 'customer_reviews'
         )
 
         # Filter parameters
@@ -271,7 +281,8 @@ class PublicProductListView(generics.ListAPIView):
             if target_cat:
                 from apps.catalogue.models import is_edible_category
                 is_edible_filter = bool(target_cat.is_edible or is_edible_category(target_cat))
-                qs = qs.filter(category_id__in=target_cat.get_descendant_ids())
+                desc_ids = target_cat.get_descendant_ids()
+                qs = qs.filter(Q(category_id__in=desc_ids) | Q(categories__id__in=desc_ids))
             else:
                 qs = qs.none()
 
@@ -282,6 +293,8 @@ class PublicProductListView(generics.ListAPIView):
                 Q(category__is_edible=True)
                 | Q(category__category_group='fresh_food')
                 | Q(category__parent__is_edible=True)
+                | Q(categories__is_edible=True)
+                | Q(categories__category_group='fresh_food')
             )
 
         is_organic_param = (self.request.query_params.get('is_organic') or '').strip().lower()
@@ -300,11 +313,13 @@ class PublicProductListView(generics.ListAPIView):
                 Q(prep_or_harvest_note__gt='')
                 | Q(category__is_edible=True)
                 | Q(category__category_group='fresh_food')
+                | Q(categories__is_edible=True)
+                | Q(categories__category_group='fresh_food')
             )
 
-        brand_slug = self.request.query_params.get('brand')
+        brand_slug = (self.request.query_params.get('brand') or '').strip()
         if brand_slug:
-            qs = qs.filter(brand__slug=brand_slug)
+            qs = qs.filter(Q(brand__slug__iexact=brand_slug) | Q(brand__name__iexact=brand_slug))
 
         store_slug = self.request.query_params.get('store')
         if store_slug:
@@ -326,13 +341,20 @@ class PublicProductListView(generics.ListAPIView):
         if is_featured is not None:
             qs = qs.filter(is_featured=is_featured.lower() == 'true')
 
+        from decimal import Decimal, InvalidOperation
         min_price = self.request.query_params.get('min_price')
-        if min_price:
-            qs = qs.filter(variants__selling_price__gte=min_price, variants__is_active=True)
+        if min_price not in (None, ''):
+            try:
+                qs = qs.filter(variants__selling_price__gte=Decimal(str(min_price)), variants__is_active=True)
+            except (InvalidOperation, TypeError, ValueError):
+                pass
 
         max_price = self.request.query_params.get('max_price')
-        if max_price:
-            qs = qs.filter(variants__selling_price__lte=max_price, variants__is_active=True)
+        if max_price not in (None, ''):
+            try:
+                qs = qs.filter(variants__selling_price__lte=Decimal(str(max_price)), variants__is_active=True)
+            except (InvalidOperation, TypeError, ValueError):
+                pass
 
         in_stock = self.request.query_params.get('in_stock')
         if in_stock and in_stock.lower() == 'true':
@@ -382,26 +404,64 @@ class PublicProductListView(generics.ListAPIView):
             except (TypeError, ValueError):
                 pass
 
-        ordering = self.request.query_params.get('ordering', '')
+        ordering = (self.request.query_params.get('ordering') or '').strip()
         if ordering == 'price_asc':
-            qs = qs.order_by('variants__selling_price')
-        elif ordering == 'price_desc':
-            qs = qs.order_by('-variants__selling_price')
-        elif ordering == 'name':
-            qs = qs.order_by('name')
-        elif ordering == 'popularity' or (not ordering and section_param == 'trending'):
-            from django.db.models import Count
-            qs = qs.annotate(order_count=Count('variants__order_items')).order_by('-order_count', '-created_at')
-        elif section_param in {'hot_deals', 'top_deals'} and not ordering:
-            from django.db.models import F, Max, FloatField, ExpressionWrapper
-            from django.db.models.functions import NullIf
+            from django.db.models import DecimalField, OuterRef, Subquery
+            min_price_sq = (
+                ProductVariant.objects.filter(product_id=OuterRef('pk'), is_active=True)
+                .order_by('selling_price')
+                .values('selling_price')[:1]
+            )
             qs = qs.annotate(
-                max_disc_pct=Max(
-                    ExpressionWrapper(
-                        (F('variants__regular_price') - F('variants__selling_price')) * 100.0 / NullIf(F('variants__regular_price'), 0),
+                sort_selling_price=Subquery(min_price_sq, output_field=DecimalField(max_digits=12, decimal_places=2))
+            ).order_by('sort_selling_price', '-created_at')
+        elif ordering == 'price_desc':
+            from django.db.models import DecimalField, OuterRef, Subquery
+            max_price_sq = (
+                ProductVariant.objects.filter(product_id=OuterRef('pk'), is_active=True)
+                .order_by('-selling_price')
+                .values('selling_price')[:1]
+            )
+            qs = qs.annotate(
+                sort_selling_price=Subquery(max_price_sq, output_field=DecimalField(max_digits=12, decimal_places=2))
+            ).order_by('-sort_selling_price', '-created_at')
+        elif ordering in {'name', '-name', 'created_at', '-created_at'}:
+            qs = qs.order_by(ordering)
+        elif ordering in {'popularity', '-popularity'} or (not ordering and section_param == 'trending'):
+            from django.db.models import Count, IntegerField, OuterRef, Subquery, Value
+            from django.db.models.functions import Coalesce
+            from apps.orders.models import OrderItem
+
+            order_count_sq = (
+                OrderItem.objects.filter(variant__product_id=OuterRef('pk'))
+                .values('variant__product_id')
+                .annotate(cnt=Count('id'))
+                .values('cnt')[:1]
+            )
+            qs = qs.annotate(
+                order_count=Coalesce(
+                    Subquery(order_count_sq, output_field=IntegerField()),
+                    Value(0),
+                )
+            )
+            direction = 'order_count' if ordering == '-popularity' else '-order_count'
+            qs = qs.order_by(direction, '-created_at')
+        elif section_param in {'hot_deals', 'top_deals'} and not ordering:
+            from django.db.models import ExpressionWrapper, F, FloatField, OuterRef, Subquery
+            from django.db.models.functions import NullIf
+            disc_sq = (
+                ProductVariant.objects.filter(product_id=OuterRef('pk'), is_active=True)
+                .annotate(
+                    disc_pct=ExpressionWrapper(
+                        (F('regular_price') - F('selling_price')) * 100.0 / NullIf(F('regular_price'), 0),
                         output_field=FloatField(),
                     )
                 )
+                .order_by('-disc_pct')
+                .values('disc_pct')[:1]
+            )
+            qs = qs.annotate(
+                max_disc_pct=Subquery(disc_sq, output_field=FloatField())
             ).order_by('-max_disc_pct', '-created_at')
         elif ordering == 'nearest' or (not ordering and (section_param == 'nearby' or is_edible_filter)):
             distinct_qs = qs.distinct()
@@ -537,11 +597,14 @@ class SimilarProductsView(generics.ListAPIView):
         if not base_product:
             base_product = Product.objects.filter(slug=lookup).first()
 
-        qs = Product.objects.filter(status=ProductStatus.APPROVED, store__is_active=True)
-        if base_product and base_product.category:
-            qs = qs.filter(category=base_product.category).exclude(id=base_product.id)
+        qs = Product.objects.filter(status=ProductStatus.APPROVED, store__is_active=True, is_deleted=False)
+        if base_product and base_product.category_id:
+            cat_ids = list({base_product.category_id, *[c.id for c in base_product.categories.all()]})
+            qs = qs.filter(Q(category_id__in=cat_ids) | Q(categories__id__in=cat_ids)).exclude(id=base_product.id)
 
-        return qs.select_related('category', 'brand', 'vendor', 'store').prefetch_related('variants', 'images')[:6]
+        return qs.select_related('category', 'brand', 'vendor', 'store').prefetch_related(
+            'categories', 'variants', 'variants__images', 'variants__inventory_records', 'images'
+        ).distinct()[:12]
 
 
 class ProductCompareStoresView(APIView):

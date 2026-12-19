@@ -759,11 +759,16 @@ class PasswordResetRequestSerializer(serializers.Serializer):
 
 
 class PasswordResetConfirmSerializer(serializers.Serializer):
-    uidb64 = serializers.CharField(required=True)
+    uidb64 = serializers.CharField(required=False, allow_blank=True)
+    uid = serializers.CharField(required=False, allow_blank=True)
     token = serializers.CharField(required=True)
     new_password = serializers.CharField(required=True, write_only=True, style={'input_type': 'password'})
 
     def validate(self, attrs):
+        resolved_uid = (attrs.get('uidb64') or attrs.get('uid') or '').strip()
+        if not resolved_uid:
+            raise serializers.ValidationError({'uidb64': 'Reset user identifier (uidb64) is required.'})
+        attrs['uidb64'] = resolved_uid
         validate_password(attrs['new_password'])
         return attrs
 
@@ -771,5 +776,53 @@ class PasswordResetConfirmSerializer(serializers.Serializer):
 class AccountActivationSerializer(serializers.Serializer):
     uidb64 = serializers.CharField(required=True)
     token = serializers.CharField(required=True)
+
+
+class SellerForgotPasswordRequestSerializer(serializers.Serializer):
+    identifier = serializers.CharField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True)
+    email = serializers.CharField(required=False, allow_blank=True)
+    recovery_email = serializers.CharField(required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        raw = (
+            attrs.get('identifier')
+            or attrs.get('username')
+            or attrs.get('recovery_email')
+            or attrs.get('email')
+            or ''
+        ).strip()
+        if not raw:
+            raise serializers.ValidationError({
+                'identifier': 'Please enter your seller username or recovery email.'
+            })
+        attrs['identifier'] = raw
+        return attrs
+
+
+class SellerForgotPasswordConfirmSerializer(serializers.Serializer):
+    identifier = serializers.CharField(required=False, allow_blank=True)
+    username = serializers.CharField(required=False, allow_blank=True)
+    email = serializers.CharField(required=False, allow_blank=True)
+    recovery_email = serializers.CharField(required=False, allow_blank=True)
+    otp = serializers.CharField(required=True, min_length=6, max_length=10)
+    new_password = serializers.CharField(required=True, write_only=True, style={'input_type': 'password'})
+
+    def validate(self, attrs):
+        raw = (
+            attrs.get('identifier')
+            or attrs.get('username')
+            or attrs.get('recovery_email')
+            or attrs.get('email')
+            or ''
+        ).strip()
+        if not raw:
+            raise serializers.ValidationError({
+                'identifier': 'Please enter your seller username or recovery email.'
+            })
+        attrs['identifier'] = raw
+        attrs['otp'] = str(attrs['otp']).strip()
+        validate_password(attrs['new_password'])
+        return attrs
 
 

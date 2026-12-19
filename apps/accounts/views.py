@@ -1,10 +1,14 @@
 from datetime import timedelta
+import logging
+import secrets
 from django.conf import settings
 from django.db.models import Q
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
-from django.core.mail import send_mail
+from django.core.mail import EmailMultiAlternatives, send_mail
+from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
+from django.utils.html import escape
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.middleware.csrf import get_token
@@ -30,8 +34,10 @@ from apps.accounts.serializers import (
     PasswordResetRequestSerializer,
     PasswordResetConfirmSerializer,
     AccountActivationSerializer,
+    SellerForgotPasswordRequestSerializer,
+    SellerForgotPasswordConfirmSerializer,
 )
-from apps.accounts.models import UserRole
+from apps.accounts.models import SellerPasswordResetOTP, UserRole
 
 User = get_user_model()
 
@@ -1133,25 +1139,80 @@ class PasswordResetRequestView(APIView):
         responses={200: dict}
     )
     def post(self, request):
+        from apps.notifications.email import is_real_notification_email
+
         serializer = PasswordResetRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        raw_id = serializer.validated_data['email'].strip().lower()
-        user = User.objects.filter(
-            Q(email__iexact=raw_id) | Q(username__iexact=raw_id) | Q(phone_number__endswith=raw_id[-10:] if len(raw_id) >= 7 else raw_id)
-        ).first()
+        raw_id = serializer.validated_data['email'].strip()
+        raw_lower = raw_id.lower()
+        user = (
+            User.objects.filter(
+                Q(email__iexact=raw_lower)
+                | Q(username__iexact=raw_lower)
+                | Q(phone_number__endswith=raw_id[-10:] if len(raw_id) >= 7 else raw_id)
+                | Q(vendor_profile__recovery_email__iexact=raw_lower)
+                | Q(vendor_profile__stores__notification_email__iexact=raw_lower)
+            )
+            .select_related('vendor_profile')
+            .distinct()
+            .first()
+        )
         if user and user.is_active:
             uidb64 = urlsafe_base64_encode(force_bytes(user.pk))
             token = default_token_generator.make_token(user)
-            try:
-                send_mail(
-                    subject="OyoPasal Password Reset",
-                    message=f"Reset your password with UID: {uidb64} and Token: {token}",
-                    from_email=getattr(settings, 'DEFAULT_FROM_EMAIL', 'noreply@oyopasal.com'),
-                    recipient_list=[user.email],
-                    fail_silently=True
+            frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:3000').rstrip('/')
+            reset_link = f"{frontend_url}/reset-password?uidb64={uidb64}&token={token}"
+
+            recipient_email = None
+            vp = getattr(user, 'vendor_profile', None)
+            candidates = [
+                getattr(vp, 'recovery_email', None) if vp else None,
+                getattr(user, 'email', None),
+            ]
+            if vp:
+                for store in vp.stores.all():
+                    candidates.append(getattr(store, 'notification_email', None))
+                    candidates.append(getattr(store, 'contact_email', None))
+            for cand in candidates:
+                if is_real_notification_email(cand):
+                    recipient_email = str(cand).strip().lower()
+                    break
+
+            if recipient_email:
+                sender = getattr(settings, 'DEFAULT_FROM_EMAIL', 'OyoPasal <support@oyopasal.com>')
+                text_body = (
+                    f"Namaste,\n\n"
+                    f"Click the link below to reset your OyoPasal password:\n"
+                    f"{reset_link}\n\n"
+                    f"Reset UID: {uidb64}\n"
+                    f"Verification Token: {token}\n\n"
+                    f"If you did not request a password reset, please ignore this email.\n"
+                    f"— OyoPasal Support"
                 )
-            except Exception:
-                pass
+                html_body = (
+                    f"<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+                    f"border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+                    f"<h2 style=\"margin:0 0 12px;color:#059669;\">Reset Your OyoPasal Password</h2>"
+                    f"<p style=\"margin:0 0 16px;font-size:14px;\">Click the button below to choose a new password:</p>"
+                    f"<p style=\"margin:0 0 18px;\">"
+                    f"<a href=\"{escape(reset_link)}\" style=\"display:inline-block;padding:12px 22px;background:#059669;color:#ffffff;"
+                    f"text-decoration:none;border-radius:8px;font-weight:700;font-size:14px;\">Reset Password</a></p>"
+                    f"<p style=\"margin:0 0 8px;font-size:12px;color:#475569;\">Or enter these credentials manually:</p>"
+                    f"<p style=\"margin:0;font-size:12px;color:#0f172a;font-family:monospace;\">"
+                    f"UID: {escape(uidb64)}<br/>Token: {escape(token)}</p>"
+                    f"</div>"
+                )
+                try:
+                    msg = EmailMultiAlternatives(
+                        subject="OyoPasal Password Reset",
+                        body=text_body,
+                        from_email=sender,
+                        to=[recipient_email],
+                    )
+                    msg.attach_alternative(html_body, "text/html")
+                    msg.send(fail_silently=True)
+                except Exception:
+                    pass
 
         return Response({
             'success': True,
@@ -1162,6 +1223,7 @@ class PasswordResetRequestView(APIView):
 class PasswordResetConfirmView(APIView):
     """
     Confirm password reset with verified token and set new password.
+    Resolves user cleanly whether uidb64 is a base64-encoded user PK or a raw email/username.
     """
     permission_classes = [AllowAny]
 
@@ -1177,27 +1239,309 @@ class PasswordResetConfirmView(APIView):
         token = serializer.validated_data['token']
         new_password = serializer.validated_data['new_password']
 
-        try:
-            uid = force_str(urlsafe_base64_decode(uidb64))
-            user = User.objects.get(pk=uid)
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-            return Response({
-                'success': False,
-                'error': {'code': 'INVALID_TOKEN', 'message': 'Invalid or expired password reset link.', 'details': None}
-            }, status=status.HTTP_400_BAD_REQUEST)
+        user = None
+        if '@' not in uidb64:
+            from django.core.exceptions import ValidationError
+            try:
+                decoded_uid = force_str(urlsafe_base64_decode(uidb64))
+                if decoded_uid:
+                    user = User.objects.filter(pk=decoded_uid).first()
+            except (TypeError, ValueError, OverflowError, UnicodeDecodeError, ValidationError):
+                user = None
 
-        if not default_token_generator.check_token(user, token):
+        if user is None:
+            raw_identifier = uidb64.strip()
+            user = (
+                User.objects.filter(
+                    Q(email__iexact=raw_identifier)
+                    | Q(username__iexact=raw_identifier)
+                    | Q(vendor_profile__recovery_email__iexact=raw_identifier)
+                    | Q(vendor_profile__stores__notification_email__iexact=raw_identifier)
+                )
+                .distinct()
+                .first()
+            )
+
+        if not user or not default_token_generator.check_token(user, token):
             return Response({
                 'success': False,
                 'error': {'code': 'INVALID_TOKEN', 'message': 'Invalid or expired password reset link.', 'details': None}
             }, status=status.HTTP_400_BAD_REQUEST)
 
         user.set_password(new_password)
-        user.save()
+        user.save(update_fields=['password'])
         return Response({
             'success': True,
             'message': 'Password has been reset successfully. You can now login with your new password.'
         }, status=status.HTTP_200_OK)
+
+
+def _mask_email(email: str) -> str:
+    local, _, domain = str(email or '').partition('@')
+    if not domain:
+        return '***'
+    if len(local) <= 2:
+        masked_local = f"{local[:1]}***"
+    else:
+        masked_local = f"{local[:2]}{'*' * min(max(len(local) - 2, 3), 6)}"
+    return f"{masked_local}@{domain}"
+
+
+def _resolve_seller_user(raw_identifier: str):
+    cleaned = raw_identifier.strip()
+    if not cleaned:
+        return None
+    seller_roles = [UserRole.VENDOR, UserRole.VENDOR_OWNER, UserRole.VENDOR_STAFF]
+    return (
+        User.objects.filter(
+            Q(role__in=seller_roles)
+            | Q(vendor_profile__isnull=False)
+            | Q(vendor_staff_roles__isnull=False),
+            is_active=True,
+        )
+        .filter(
+            Q(username__iexact=cleaned)
+            | Q(email__iexact=cleaned)
+            | Q(vendor_profile__recovery_email__iexact=cleaned)
+            | Q(vendor_profile__stores__notification_email__iexact=cleaned)
+            | Q(vendor_profile__stores__contact_email__iexact=cleaned)
+        )
+        .select_related('vendor_profile')
+        .distinct()
+        .first()
+    )
+
+
+def _resolve_seller_recovery_email(user) -> str | None:
+    from apps.notifications.email import is_real_notification_email
+
+    vp = getattr(user, 'vendor_profile', None)
+    candidates = []
+    if vp:
+        candidates.append(getattr(vp, 'recovery_email', None))
+        for store in vp.stores.all():
+            candidates.append(getattr(store, 'notification_email', None))
+            candidates.append(getattr(store, 'contact_email', None))
+    candidates.append(getattr(user, 'email', None))
+
+    # Prefer recovery_email, then real user.email, then store emails
+    ordered = []
+    if vp and getattr(vp, 'recovery_email', None):
+        ordered.append(vp.recovery_email)
+    ordered.append(getattr(user, 'email', None))
+    ordered.extend(candidates)
+
+    for candidate in ordered:
+        if is_real_notification_email(candidate):
+            return str(candidate).strip().lower()
+    return None
+
+
+class SellerForgotPasswordRequestView(APIView):
+    """
+    Request a 6-digit OTP email (10-minute expiry) for resetting a seller's password.
+    Supports lookup by seller username, account email, or VendorProfile.recovery_email.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        summary="Seller Forgot Password OTP Request",
+        request=SellerForgotPasswordRequestSerializer,
+        responses={200: dict},
+    )
+    def post(self, request):
+        serializer = SellerForgotPasswordRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        identifier = serializer.validated_data['identifier']
+
+        user = _resolve_seller_user(identifier)
+        if not user:
+            return Response(
+                {
+                    'success': False,
+                    'error': {
+                        'code': 'SELLER_NOT_FOUND',
+                        'message': 'No active seller account matched that username or recovery email.',
+                    },
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        target_email = _resolve_seller_recovery_email(user)
+        if not target_email:
+            return Response(
+                {
+                    'success': False,
+                    'error': {
+                        'code': 'NO_RECOVERY_EMAIL',
+                        'message': 'No verified recovery email is configured for this seller account. Please contact support@oyopasal.com.',
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        otp_code = f"{secrets.randbelow(1000000):06d}"
+        expires_at = timezone.now() + timedelta(minutes=10)
+
+        SellerPasswordResetOTP.objects.filter(user=user, is_used=False).update(is_used=True)
+        otp_obj = SellerPasswordResetOTP.objects.create(
+            user=user,
+            target_email=target_email,
+            otp_code=otp_code,
+            expires_at=expires_at,
+        )
+
+        sender = getattr(settings, 'DEFAULT_FROM_EMAIL', 'OyoPasal <support@oyopasal.com>')
+        seller_label = user.username or user.full_name or user.email
+        subject = 'OyoPasal Seller Password Reset OTP'
+        text_body = (
+            f"Namaste {seller_label},\n\n"
+            f"Your 6-digit OyoPasal Seller Password Reset OTP is: {otp_code}\n\n"
+            f"This code expires in 10 minutes. If you did not request a password reset, please ignore this email.\n\n"
+            f"— OyoPasal Support (support@oyopasal.com)"
+        )
+        html_body = (
+            f"<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            f"border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            f"<h2 style=\"margin:0 0 12px;color:#059669;\">OyoPasal Seller Password Reset</h2>"
+            f"<p style=\"margin:0 0 16px;font-size:14px;\">Namaste <strong>{escape(seller_label)}</strong>,</p>"
+            f"<p style=\"margin:0 0 16px;font-size:14px;\">Use the 6-digit OTP below to reset your seller portal password:</p>"
+            f"<div style=\"font-size:28px;font-weight:800;letter-spacing:6px;text-align:center;"
+            f"padding:14px 20px;background:#ecfdf5;color:#047857;border-radius:10px;border:1px solid #a7f3d0;\">"
+            f"{otp_code}</div>"
+            f"<p style=\"margin:16px 0 0;font-size:12px;color:#64748b;\">"
+            f"This OTP expires in <strong>10 minutes</strong>. If you didn't request this, you can safely ignore this message.</p>"
+            f"</div>"
+        )
+
+        try:
+            email_msg = EmailMultiAlternatives(
+                subject=subject,
+                body=text_body,
+                from_email=sender,
+                to=[target_email],
+            )
+            email_msg.attach_alternative(html_body, 'text/html')
+            email_msg.send(fail_silently=False)
+        except Exception as exc:
+            otp_obj.is_used = True
+            otp_obj.save(update_fields=['is_used', 'updated_at'])
+            logging.getLogger('apps.accounts.auth').warning(
+                'Seller forgot-password OTP email failed for user=%s email=%s: %s',
+                user.id,
+                target_email,
+                exc,
+            )
+            return Response(
+                {
+                    'success': False,
+                    'error': {
+                        'code': 'EMAIL_DELIVERY_FAILED',
+                        'message': 'Unable to dispatch OTP email right now. Please try again shortly.',
+                    },
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        masked = _mask_email(target_email)
+        return Response(
+            {
+                'success': True,
+                'message': f'A 6-digit OTP has been sent to {masked}. It expires in 10 minutes.',
+                'masked_email': masked,
+                'expires_in_minutes': 10,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SellerForgotPasswordConfirmView(APIView):
+    """
+    Verify 6-digit OTP and reset a seller account's password.
+    """
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        summary="Seller Forgot Password OTP Confirm",
+        request=SellerForgotPasswordConfirmSerializer,
+        responses={200: dict},
+    )
+    def post(self, request):
+        serializer = SellerForgotPasswordConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        identifier = serializer.validated_data['identifier']
+        submitted_otp = serializer.validated_data['otp']
+        new_password = serializer.validated_data['new_password']
+
+        user = _resolve_seller_user(identifier)
+        if not user:
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 'INVALID_OTP', 'message': 'Invalid or expired OTP verification request.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        otp_record = (
+            SellerPasswordResetOTP.objects.filter(user=user, is_used=False)
+            .order_by('-created_at')
+            .first()
+        )
+        if not otp_record:
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 'INVALID_OTP', 'message': 'No active OTP found. Please request a new code.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if otp_record.expires_at < timezone.now():
+            otp_record.is_used = True
+            otp_record.save(update_fields=['is_used', 'updated_at'])
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 'OTP_EXPIRED', 'message': 'OTP has expired. Please request a new 6-digit code.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if otp_record.attempts >= 5:
+            otp_record.is_used = True
+            otp_record.save(update_fields=['is_used', 'updated_at'])
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 'OTP_LOCKED', 'message': 'Too many invalid attempts. Please request a new OTP.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not secrets.compare_digest(str(otp_record.otp_code), submitted_otp):
+            otp_record.attempts += 1
+            otp_record.save(update_fields=['attempts', 'updated_at'])
+            return Response(
+                {
+                    'success': False,
+                    'error': {'code': 'INVALID_OTP', 'message': 'Invalid 6-digit OTP code.'},
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+        otp_record.is_used = True
+        otp_record.save(update_fields=['is_used', 'updated_at'])
+
+        return Response(
+            {
+                'success': True,
+                'message': 'Password reset successfully. You can now sign in with your new password.',
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class AccountActivationView(APIView):

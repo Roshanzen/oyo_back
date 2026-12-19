@@ -498,6 +498,27 @@ class SellerProductsView(APIView):
 
             is_featured = placement['is_featured']
 
+            raw_ptype = str(request.data.get('product_type') or 'SIMPLE').strip().upper()
+            product_type = raw_ptype if raw_ptype in {'SIMPLE', 'VARIABLE'} else 'SIMPLE'
+            raw_var_attrs = request.data.get('variation_attributes')
+            if isinstance(raw_var_attrs, str):
+                import json
+                try:
+                    raw_var_attrs = json.loads(raw_var_attrs)
+                except (ValueError, TypeError):
+                    raw_var_attrs = []
+            if not isinstance(raw_var_attrs, list):
+                raw_var_attrs = []
+            raw_specs = request.data.get('specifications')
+            if isinstance(raw_specs, str):
+                import json
+                try:
+                    raw_specs = json.loads(raw_specs)
+                except (ValueError, TypeError):
+                    raw_specs = []
+            if not isinstance(raw_specs, list):
+                raw_specs = []
+
             product = Product.objects.create(
                 vendor=vendor,
                 store=store,
@@ -511,6 +532,9 @@ class SellerProductsView(APIView):
                 meta_title=str(request.data.get('meta_title') or '').strip()[:255],
                 meta_description=str(request.data.get('meta_description') or '').strip(),
                 video_url=str(request.data.get('video_url') or '').strip()[:500],
+                product_type=product_type,
+                variation_attributes=raw_var_attrs,
+                specifications=raw_specs,
                 is_organic=is_organic,
                 is_veg=is_veg,
                 prep_or_harvest_note=prep_or_harvest_note,
@@ -526,9 +550,15 @@ class SellerProductsView(APIView):
                 base_sku=base_sku
             )
 
-            extra_cat_ids = request.data.get('categories') or request.data.get('category_ids') or []
+            extra_cat_ids = request.data.get('categories') if 'categories' in request.data else (request.data.get('category_ids') or [])
             if isinstance(extra_cat_ids, list) and extra_cat_ids:
-                valid_extra = Category.objects.filter(id__in=[c for c in extra_cat_ids if is_valid_uuid(c)], is_active=True, is_deleted=False)
+                uuid_tokens = [c for c in extra_cat_ids if is_valid_uuid(c)]
+                slug_tokens = [str(c).strip() for c in extra_cat_ids if c and not is_valid_uuid(c)]
+                valid_extra = Category.objects.filter(
+                    Q(id__in=uuid_tokens) | Q(slug__in=slug_tokens),
+                    is_active=True,
+                    is_deleted=False,
+                ).distinct()
                 product.categories.set(valid_extra)
 
             frames_360_urls = request.data.get('frames_360') or request.data.get('frames_360_urls') or []
@@ -564,20 +594,34 @@ class SellerProductsView(APIView):
                     c_name = str(v_item.get('color') or v_item.get('color_name') or '').strip()
                     c_code = str(v_item.get('color_code') or v_item.get('color_value') or '').strip()
                     s_name = str(v_item.get('size') or '').strip()
+                    w_val = str(v_item.get('weight') or '').strip()[:60]
                     raw_v_sell = v_item.get('price') if v_item.get('price') is not None else v_item.get('discounted_price')
                     v_sell = Decimal(str(raw_v_sell)) if raw_v_sell is not None and str(raw_v_sell).strip() != '' else discounted_price
 
                     raw_v_reg = v_item.get('original_price') if v_item.get('original_price') is not None else v_item.get('regular_price')
                     v_reg = Decimal(str(raw_v_reg)) if raw_v_reg is not None and str(raw_v_reg).strip() != '' else original_price
+                    if v_reg < v_sell:
+                        v_reg = v_sell
 
                     raw_v_stock = v_item.get('stock') if v_item.get('stock') is not None else v_item.get('stock_quantity')
                     v_stock = int(raw_v_stock) if raw_v_stock is not None and str(raw_v_stock).strip() != '' else stock
                     v_img = str(v_item.get('image_url') or '').strip()
                     v_sku = str(v_item.get('sku') or f"{base_sku}-V{idx+1}")
 
+                    custom_attrs = dict(v_item.get('attributes') or {}) if isinstance(v_item.get('attributes'), dict) else {}
+                    label_parts = []
+                    for attr_k, attr_v in custom_attrs.items():
+                        if attr_k not in {'name', 'unit', 'color', 'color_name', 'color_code', 'color_value', 'size', 'image_url'} and str(attr_v or '').strip():
+                            label_parts.append(str(attr_v).strip())
+                    default_name = (
+                        ' / '.join(p for p in [c_name, s_name, w_val, *label_parts] if p)
+                        or custom_attrs.get('name')
+                        or f"Option {idx+1}"
+                    )
                     attrs = {
-                        'name': f"{c_name} / {s_name}" if c_name and s_name else (c_name or s_name or f"Option {idx+1}"),
-                        'unit': unit
+                        **custom_attrs,
+                        'name': str(v_item.get('name') or default_name).strip(),
+                        'unit': unit,
                     }
                     if c_name:
                         attrs['color'] = c_name
@@ -586,6 +630,8 @@ class SellerProductsView(APIView):
                         attrs['color_code'] = c_code
                     if s_name:
                         attrs['size'] = s_name
+                    if w_val:
+                        attrs['weight'] = w_val
                     if v_img:
                         attrs['image_url'] = v_img
 
@@ -595,9 +641,14 @@ class SellerProductsView(APIView):
                         regular_price=v_reg,
                         selling_price=v_sell,
                         attributes=attrs,
+                        weight=w_val,
+                        image_url=v_img[:500] if v_img else '',
                         is_default=(idx == 0),
                         is_active=bool(v_item.get('is_active', True))
                     )
+                    if len(created_variants) == 0 and product_type != 'VARIABLE' and len(variants_input) > 1:
+                        product.product_type = 'VARIABLE'
+                        product.save(update_fields=['product_type'])
                     created_variants.append((new_v, v_stock, v_img))
             else:
                 variant = ProductVariant.objects.create(
@@ -733,6 +784,30 @@ class SellerProductDetailView(APIView):
                 product.meta_description = str(request.data.get('meta_description') or '').strip()
             if 'video_url' in request.data:
                 product.video_url = str(request.data.get('video_url') or '').strip()[:500]
+            if 'product_type' in request.data:
+                raw_ptype = str(request.data.get('product_type') or 'SIMPLE').strip().upper()
+                if raw_ptype in {'SIMPLE', 'VARIABLE'}:
+                    product.product_type = raw_ptype
+            if 'variation_attributes' in request.data:
+                raw_va = request.data.get('variation_attributes')
+                if isinstance(raw_va, str):
+                    import json
+                    try:
+                        raw_va = json.loads(raw_va)
+                    except (ValueError, TypeError):
+                        raw_va = []
+                if isinstance(raw_va, list):
+                    product.variation_attributes = raw_va
+            if 'specifications' in request.data:
+                raw_sp = request.data.get('specifications')
+                if isinstance(raw_sp, str):
+                    import json
+                    try:
+                        raw_sp = json.loads(raw_sp)
+                    except (ValueError, TypeError):
+                        raw_sp = []
+                if isinstance(raw_sp, list):
+                    product.specifications = raw_sp
             if 'base_sku' in request.data or 'sku' in request.data:
                 candidate_sku = str(request.data.get('base_sku') or request.data.get('sku') or '').strip()[:100]
                 if candidate_sku and not Product.objects.filter(base_sku=candidate_sku).exclude(id=product.id).exists():
@@ -752,9 +827,15 @@ class SellerProductDetailView(APIView):
                 if req_status in {'DRAFT', 'SUBMITTED'}:
                     product.status = req_status
             if 'categories' in request.data or 'category_ids' in request.data:
-                extra_cats = request.data.get('categories') or request.data.get('category_ids') or []
+                extra_cats = request.data.get('categories') if 'categories' in request.data else (request.data.get('category_ids') or [])
                 if isinstance(extra_cats, list):
-                    valid_extra = Category.objects.filter(id__in=[c for c in extra_cats if is_valid_uuid(c)], is_active=True, is_deleted=False)
+                    uuid_tokens = [c for c in extra_cats if is_valid_uuid(c)]
+                    slug_tokens = [str(c).strip() for c in extra_cats if c and not is_valid_uuid(c)]
+                    valid_extra = Category.objects.filter(
+                        Q(id__in=uuid_tokens) | Q(slug__in=slug_tokens),
+                        is_active=True,
+                        is_deleted=False,
+                    ).distinct()
                     product.categories.set(valid_extra)
             if 'is_organic' in request.data:
                 product.is_organic = _parse_bool(request.data['is_organic'])
@@ -821,6 +902,7 @@ class SellerProductDetailView(APIView):
                     c_name = str(v_item.get('color') or v_item.get('color_name') or '').strip()
                     c_code = str(v_item.get('color_code') or v_item.get('color_value') or '').strip()
                     s_name = str(v_item.get('size') or '').strip()
+                    w_val = str(v_item.get('weight') or '').strip()[:60]
 
                     raw_v_sell = v_item.get('price') if v_item.get('price') is not None else v_item.get('discounted_price')
                     v_sell = Decimal(str(raw_v_sell)) if raw_v_sell is not None and str(raw_v_sell).strip() != '' else Decimal('100')
@@ -836,9 +918,20 @@ class SellerProductDetailView(APIView):
                     v_img = str(v_item.get('image_url') or '').strip()
                     v_sku = str(v_item.get('sku') or f"{product.base_sku}-V{idx+1}")
 
+                    custom_attrs = dict(v_item.get('attributes') or {}) if isinstance(v_item.get('attributes'), dict) else {}
+                    label_parts = []
+                    for attr_k, attr_v in custom_attrs.items():
+                        if attr_k not in {'name', 'unit', 'color', 'color_name', 'color_code', 'color_value', 'size', 'image_url'} and str(attr_v or '').strip():
+                            label_parts.append(str(attr_v).strip())
+                    default_name = (
+                        ' / '.join(p for p in [c_name, s_name, w_val, *label_parts] if p)
+                        or custom_attrs.get('name')
+                        or f"Option {idx+1}"
+                    )
                     attrs = {
-                        'name': f"{c_name} / {s_name}" if c_name and s_name else (c_name or s_name or f"Option {idx+1}"),
-                        'unit': product.unit
+                        **custom_attrs,
+                        'name': str(v_item.get('name') or default_name).strip(),
+                        'unit': product.unit,
                     }
                     if c_name:
                         attrs['color'] = c_name
@@ -847,6 +940,8 @@ class SellerProductDetailView(APIView):
                         attrs['color_code'] = c_code
                     if s_name:
                         attrs['size'] = s_name
+                    if w_val:
+                        attrs['weight'] = w_val
                     if v_img:
                         attrs['image_url'] = v_img
 
@@ -873,6 +968,8 @@ class SellerProductDetailView(APIView):
                         existing_v.regular_price = v_reg
                         existing_v.selling_price = v_sell
                         existing_v.attributes = attrs
+                        existing_v.weight = w_val
+                        existing_v.image_url = v_img[:500] if v_img else ''
                         existing_v.is_default = (idx == 0)
                         existing_v.is_active = is_active_val
                         existing_v.save()
@@ -884,6 +981,8 @@ class SellerProductDetailView(APIView):
                             regular_price=v_reg,
                             selling_price=v_sell,
                             attributes=attrs,
+                            weight=w_val,
+                            image_url=v_img[:500] if v_img else '',
                             is_default=(idx == 0),
                             is_active=is_active_val
                         )
@@ -1210,6 +1309,130 @@ class SellerProductImageDetailView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+def _serialize_seller_suborder(so, include_details: bool = False):
+    parent = so.parent_order
+    customer_name = 'Customer'
+    customer_phone = ''
+    customer_email = ''
+    if parent and parent.customer:
+        customer_name = getattr(parent.customer, 'first_name', '') or getattr(parent.customer, 'full_name', '') or 'Customer'
+        customer_phone = getattr(parent.customer, 'phone_number', '') or ''
+        customer_email = getattr(parent.customer, 'email', '') or ''
+
+    snap = parent.shipping_address_snapshot if (parent and parent.shipping_address_snapshot) else {}
+    customer_name = snap.get('recipient_name') or customer_name
+    customer_phone = (getattr(parent, 'delivery_phone', '') if parent else '') or snap.get('recipient_phone') or snap.get('phone') or customer_phone
+    customer_area = snap.get('municipality') or snap.get('area') or snap.get('district') or ''
+    delivery_street = snap.get('tole_street') or snap.get('street', '')
+    delivery_city = snap.get('district') or snap.get('city') or ''
+    notes = (parent.customer_notes if parent else '') or snap.get('landmark', '')
+
+    st = so.status
+    if st == 'CONFIRMED':
+        st = 'CONFIRMED_BY_VENDOR'
+
+    subtotal_val = float(so.subtotal or 0.0)
+    delivery_fee_val = float(getattr(so, 'delivery_fee', 0.0) or 0.0)
+    net_val = float(so.vendor_net_amount or so.subtotal or 0.0)
+    comm_val = float(so.commission_amount or 0.0)
+    tax_val = 0.0
+
+    items_list = []
+    for item in so.items.all():
+        prod = getattr(item.variant, 'product', None) if item.variant else None
+        unit_str = getattr(prod, 'unit', 'piece') or 'piece' if prod else 'piece'
+        u_price = float(item.unit_price or 0.0)
+        t_price = float(item.total_price or (u_price * item.quantity))
+        tax_val += float(getattr(item, 'tax_amount', 0.0) or 0.0)
+        attrs = getattr(item, 'attributes_snapshot', None) or (getattr(item.variant, 'attributes', {}) if item.variant else {}) or {}
+        color_val = attrs.get('color') or attrs.get('color_name') or attrs.get('Color') or ''
+        size_val = attrs.get('size') or attrs.get('Size') or ''
+        weight_val = attrs.get('weight') or attrs.get('Weight') or (getattr(item.variant, 'weight', '') if item.variant else '') or ''
+        item_img = getattr(item, 'image_url', '') or ''
+        if not item_img and item.variant:
+            item_img = getattr(item.variant, 'image_url', '') or attrs.get('image_url') or ''
+        if not item_img and prod and hasattr(prod, 'images'):
+            p_imgs = list(prod.images.all())
+            p_first = next((im for im in p_imgs if im.is_primary), None) or (p_imgs[0] if p_imgs else None)
+            item_img = p_first.image_url if p_first else ''
+        items_list.append({
+            'id': str(item.id),
+            'product_id': str(prod.id) if prod else '',
+            'product_slug': getattr(prod, 'slug', '') if prod else '',
+            'product_name': getattr(item, 'product_title_snapshot', '') or item.product_name,
+            'sku': getattr(item, 'variant_sku', '') or (getattr(item.variant, 'sku', '') if item.variant else ''),
+            'quantity': item.quantity,
+            'price': u_price,
+            'unit_price': u_price,
+            'total': t_price,
+            'unit': unit_str,
+            'color': color_val,
+            'size': size_val,
+            'weight': weight_val,
+            'attributes': attrs,
+            'variant_name': attrs.get('name') or '',
+            'image_url': item_img,
+        })
+
+    payload = {
+        'fulfillment_id': str(so.id),
+        'order_id': str(parent.id) if parent else str(so.id),
+        'order_number': so.sub_order_number or (parent.order_number if parent else f'ORD-{so.id}'),
+        'parent_order_number': parent.order_number if parent else '',
+        'store_name': so.store_name_snapshot or (so.store.name if getattr(so, 'store', None) else ''),
+        'status': st,
+        'parent_order_status': parent.status if parent else st,
+        'subtotal': subtotal_val,
+        'delivery_fee': delivery_fee_val,
+        'tax_amount': round(tax_val, 2),
+        'discount_amount': float(getattr(parent, 'discount_total', 0.0) or 0.0) if parent else 0.0,
+        'total_amount': round(subtotal_val + delivery_fee_val, 2),
+        'commission_rate': float(so.commission_rate or 0.0),
+        'commission_amount': comm_val,
+        'net_payout': net_val,
+        'created_at': so.created_at.isoformat() if so.created_at else None,
+        'customer_name': customer_name,
+        'customer_phone': customer_phone,
+        'customer_email': customer_email,
+        'alternate_phone': getattr(parent, 'alternate_phone', '') if parent else '',
+        'delivery_option': getattr(parent, 'delivery_option', 'EXPRESS_12_MINS') if parent else 'EXPRESS_12_MINS',
+        'scheduled_date': parent.scheduled_date.isoformat() if (parent and getattr(parent, 'scheduled_date', None)) else None,
+        'scheduled_time_slot': getattr(parent, 'scheduled_time_slot', '') if parent else '',
+        'customer_area': customer_area,
+        'delivery_address': delivery_street,
+        'delivery_city': delivery_city,
+        'payment_method': getattr(parent, 'payment_method', 'COD') if parent else 'COD',
+        'payment_status': getattr(parent, 'payment_status', 'UNPAID') if parent else 'UNPAID',
+        'notes': notes,
+        'items_count': len(items_list),
+        'items': items_list,
+    }
+    if include_details:
+        timeline_rows = []
+        raw_timeline = list(so.timeline.all()) if hasattr(so, 'timeline') else []
+        if parent and hasattr(parent, 'timeline'):
+            raw_timeline.extend(list(parent.timeline.all()))
+        raw_timeline.sort(key=lambda t: t.created_at or so.created_at)
+        for hist in raw_timeline:
+            timeline_rows.append({
+                'id': str(hist.id),
+                'previous_status': hist.previous_status,
+                'new_status': hist.new_status,
+                'remarks': hist.remarks,
+                'created_at': hist.created_at.isoformat() if hist.created_at else None,
+            })
+        payload.update({
+            'shipping_address_snapshot': snap,
+            'tracking_number': getattr(so, 'tracking_number', '') or '',
+            'delivery_provider': getattr(so, 'delivery_provider', '') or '',
+            'cancellation_reason': getattr(so, 'cancellation_reason', '') or '',
+            'shipped_at': so.shipped_at.isoformat() if getattr(so, 'shipped_at', None) else None,
+            'delivered_at': so.delivered_at.isoformat() if getattr(so, 'delivered_at', None) else None,
+            'timeline': timeline_rows,
+        })
+    return payload
+
+
 class SellerOrdersView(APIView):
     """List orders and fulfillments for this vendor."""
     permission_classes = [IsAuthenticatedVendor]
@@ -1222,7 +1445,7 @@ class SellerOrdersView(APIView):
             return Response({'count': 0, 'results': []})
 
         suborders = VendorSubOrder.objects.filter(vendor=vendor).select_related(
-            'parent_order', 'parent_order__customer'
+            'parent_order', 'parent_order__customer', 'store'
         ).prefetch_related('items', 'items__variant', 'items__variant__product', 'items__variant__product__images').order_by('-created_at')
 
         status_filter = (request.query_params.get('status') or '').strip().upper()
@@ -1240,91 +1463,51 @@ class SellerOrdersView(APIView):
             else:
                 suborders = suborders.filter(status=status_filter)
 
-        results = []
-        for so in suborders:
-            parent = so.parent_order
-            customer_name = 'Customer'
-            customer_phone = ''
-            if parent and parent.customer:
-                customer_name = getattr(parent.customer, 'first_name', '') or getattr(parent.customer, 'full_name', '') or 'Customer'
-                customer_phone = getattr(parent.customer, 'phone_number', '') or ''
+        search_q = (request.query_params.get('search') or '').strip()
+        if search_q:
+            suborders = suborders.filter(
+                Q(sub_order_number__icontains=search_q)
+                | Q(parent_order__order_number__icontains=search_q)
+                | Q(parent_order__delivery_phone__icontains=search_q)
+                | Q(parent_order__customer__first_name__icontains=search_q)
+                | Q(parent_order__customer__email__icontains=search_q)
+            ).distinct()
 
-            snap = parent.shipping_address_snapshot if (parent and parent.shipping_address_snapshot) else {}
-            customer_name = snap.get('recipient_name') or customer_name
-            customer_phone = (getattr(parent, 'delivery_phone', '') if parent else '') or snap.get('recipient_phone') or snap.get('phone') or customer_phone
-            customer_area = snap.get('municipality') or snap.get('area') or snap.get('district') or ''
-            delivery_street = snap.get('tole_street') or snap.get('street', '')
-            delivery_city = snap.get('district') or snap.get('city') or ''
-            notes = (parent.customer_notes if parent else '') or snap.get('landmark', '')
-
-            # Normalize status for vendor frontend
-            st = so.status
-            if st == 'CONFIRMED':
-                st = 'CONFIRMED_BY_VENDOR'
-
-            subtotal_val = float(so.subtotal or 0.0)
-            net_val = float(so.vendor_net_amount or so.subtotal or 0.0)
-            comm_val = float(so.commission_amount or 0.0)
-
-            items_list = []
-            for item in so.items.all():
-                prod = getattr(item.variant, 'product', None) if item.variant else None
-                unit_str = getattr(prod, 'unit', 'piece') or 'piece' if prod else 'piece'
-                u_price = float(item.unit_price or 0.0)
-                t_price = float(item.total_price or (u_price * item.quantity))
-                attrs = getattr(item.variant, 'attributes', {}) or {} if item.variant else {}
-                color_val = attrs.get('color') or attrs.get('color_name') or ''
-                size_val = attrs.get('size') or ''
-                item_img = getattr(item, 'image_url', '') or ''
-                if not item_img and prod and hasattr(prod, 'images'):
-                    p_imgs = list(prod.images.all())
-                    p_first = next((im for im in p_imgs if im.is_primary), None) or (p_imgs[0] if p_imgs else None)
-                    item_img = p_first.image_url if p_first else ''
-                items_list.append({
-                    'id': str(item.id),
-                    'product_name': item.product_name,
-                    'quantity': item.quantity,
-                    'price': u_price,
-                    'unit_price': u_price,
-                    'total': t_price,
-                    'unit': unit_str,
-                    'color': color_val,
-                    'size': size_val,
-                    'variant_name': attrs.get('name') or '',
-                    'image_url': item_img,
-                })
-
-            results.append({
-                'fulfillment_id': str(so.id),
-                'order_id': str(parent.id) if parent else str(so.id),
-                'order_number': so.sub_order_number or (parent.order_number if parent else f'ORD-{so.id}'),
-                'status': st,
-                'parent_order_status': parent.status if parent else st,
-                'subtotal': subtotal_val,
-                'total_amount': subtotal_val,
-                'commission_rate': float(so.commission_rate or 0.0),
-                'commission_amount': comm_val,
-                'net_payout': net_val,
-                'created_at': so.created_at.isoformat() if so.created_at else None,
-                'customer_name': customer_name,
-                'customer_phone': customer_phone,
-                'alternate_phone': getattr(parent, 'alternate_phone', '') if parent else '',
-                'delivery_option': getattr(parent, 'delivery_option', 'EXPRESS_12_MINS') if parent else 'EXPRESS_12_MINS',
-                'scheduled_date': parent.scheduled_date.isoformat() if (parent and getattr(parent, 'scheduled_date', None)) else None,
-                'scheduled_time_slot': getattr(parent, 'scheduled_time_slot', '') if parent else '',
-                'customer_area': customer_area,
-                'delivery_address': delivery_street,
-                'delivery_city': delivery_city,
-                'payment_method': getattr(parent, 'payment_method', 'COD') if parent else 'COD',
-                'payment_status': getattr(parent, 'payment_status', 'UNPAID') if parent else 'UNPAID',
-                'notes': notes,
-                'items_count': len(items_list),
-                'items': items_list
-            })
-
+        results = [_serialize_seller_suborder(so, include_details=False) for so in suborders]
         return Response({
             'count': len(results),
             'results': results
+        })
+
+
+class SellerOrderDetailView(APIView):
+    """Retrieve complete order detail for a vendor suborder with strict tenant isolation."""
+    permission_classes = [IsAuthenticatedVendor]
+
+    def get(self, request, fulfillment_id):
+        vendor, err_resp = resolve_authenticated_vendor(request)
+        if err_resp:
+            return err_resp
+        if not vendor:
+            return Response({'success': False, 'message': 'Vendor profile required.'}, status=status.HTTP_403_FORBIDDEN)
+
+        qs = VendorSubOrder.objects.filter(vendor=vendor).select_related(
+            'parent_order', 'parent_order__customer', 'store'
+        ).prefetch_related(
+            'items', 'items__variant', 'items__variant__product', 'items__variant__product__images',
+            'timeline', 'parent_order__timeline'
+        )
+        so = None
+        if is_valid_uuid(fulfillment_id):
+            so = qs.filter(Q(id=fulfillment_id) | Q(parent_order_id=fulfillment_id)).first()
+        if not so:
+            so = qs.filter(Q(sub_order_number=fulfillment_id) | Q(parent_order__order_number=fulfillment_id)).first()
+        if not so:
+            return Response({'success': False, 'message': 'Order not found for your store.'}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response({
+            'success': True,
+            'order': _serialize_seller_suborder(so, include_details=True)
         })
 
 

@@ -26,7 +26,7 @@ class VendorEmailDispatcher:
 
     @classmethod
     def send(cls, to_email: str, subject: str, html_content: str, text_content: str = "", from_email: str = None) -> tuple[bool, str, str]:
-        sender = from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', 'notifications@oyopasal.com')
+        sender = from_email or getattr(settings, 'DEFAULT_FROM_EMAIL', 'OyoPasal <support@oyopasal.com>')
         resend_api_key = getattr(settings, 'RESEND_API_KEY', '') or os.getenv('RESEND_API_KEY', '')
 
         backend_used = 'django_email_backend'
@@ -276,7 +276,7 @@ class VendorOrderNotificationService:
                         'vendor': vendor,
                         'store': store,
                         'recipient_email': recipient_email,
-                        'sender_email': getattr(settings, 'DEFAULT_FROM_EMAIL', 'notifications@oyopasal.com'),
+                        'sender_email': getattr(settings, 'DEFAULT_FROM_EMAIL', 'OyoPasal <support@oyopasal.com>'),
                         'subject': email_subject,
                         'status': VendorOrderNotificationLog.NotificationStatus.SENT if is_sent else VendorOrderNotificationLog.NotificationStatus.FAILED,
                         'sent_at': timezone.now() if is_sent else None,

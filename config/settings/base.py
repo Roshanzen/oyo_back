@@ -268,9 +268,13 @@ else:
 # Email Service Configuration (SMTP via env vars, Resend API, or Console fallback)
 EMAIL_HOST = os.getenv('EMAIL_HOST', '').strip()
 EMAIL_PORT = int(os.getenv('EMAIL_PORT') or 587)
+EMAIL_USE_SSL = os.getenv('EMAIL_USE_SSL', 'False').strip().lower() in ('true', '1', 'yes')
 EMAIL_USE_TLS = os.getenv('EMAIL_USE_TLS', 'True').strip().lower() in ('true', '1', 'yes')
+if EMAIL_USE_SSL:
+    EMAIL_USE_TLS = False
 EMAIL_HOST_USER = os.getenv('EMAIL_HOST_USER', '').strip()
 EMAIL_HOST_PASSWORD = os.getenv('EMAIL_HOST_PASSWORD', '').strip()
+EMAIL_TIMEOUT = int(os.getenv('EMAIL_TIMEOUT') or 15)
 
 _DEFAULT_EMAIL_BACKEND = (
     'django.core.mail.backends.smtp.EmailBackend'
@@ -280,8 +284,9 @@ _DEFAULT_EMAIL_BACKEND = (
 EMAIL_BACKEND = os.getenv('EMAIL_BACKEND', _DEFAULT_EMAIL_BACKEND)
 DEFAULT_FROM_EMAIL = os.getenv(
     'DEFAULT_FROM_EMAIL',
-    EMAIL_HOST_USER or 'notifications@oyopasal.com'
+    f"OyoPasal <{EMAIL_HOST_USER}>" if EMAIL_HOST_USER else 'OyoPasal <support@oyopasal.com>'
 )
+SERVER_EMAIL = os.getenv('SERVER_EMAIL', DEFAULT_FROM_EMAIL)
 RESEND_API_KEY = os.getenv('RESEND_API_KEY', '')
 FRONTEND_URL = os.getenv(
     'FRONTEND_URL',

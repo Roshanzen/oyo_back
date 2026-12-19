@@ -25,6 +25,13 @@ class VendorProfile(BaseModel):
     registration_number = models.CharField('Company Registration No', max_length=100, blank=True)
     business_category = models.CharField(max_length=100, blank=True)
     store_description = models.TextField(blank=True)
+    recovery_email = models.EmailField(
+        'Recovery Email Address',
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text='Real recovery email for password resets and critical store alerts (for username-based seller accounts).'
+    )
 
     status = models.CharField(
         max_length=20,
@@ -60,6 +67,9 @@ class VendorProfile(BaseModel):
 
     def __str__(self):
         return f"{self.business_name} ({self.get_status_display()})"
+
+
+SellerProfile = VendorProfile
 
 
 class VendorDocument(BaseModel):
@@ -270,6 +280,33 @@ class SellerApplicationAudit(models.Model):
     def __str__(self):
         actor_name = self.actor.email if self.actor else "System"
         return f"{self.application.application_number} - {self.action} by {actor_name} at {self.created_at}"
+
+
+class VendorCustomerContact(BaseModel):
+    """
+    CRM customer contact imported or maintained by a vendor (via Excel/CSV import).
+    Merged cleanly into the Seller Customers CRM directory alongside order buyers.
+    """
+    vendor = models.ForeignKey(
+        VendorProfile,
+        on_delete=models.CASCADE,
+        related_name='crm_contacts',
+    )
+    full_name = models.CharField(max_length=150)
+    phone = models.CharField(max_length=32, blank=True, db_index=True)
+    email = models.EmailField(blank=True, db_index=True)
+    delivery_address = models.CharField(max_length=255, blank=True)
+    notes = models.TextField(blank=True)
+    source = models.CharField(max_length=32, default='EXCEL_IMPORT')
+
+    class Meta:
+        verbose_name = 'Vendor Customer Contact'
+        verbose_name_plural = 'Vendor Customer Contacts'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.full_name} ({self.vendor.business_name})"
+
 
 
 

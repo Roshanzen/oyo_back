@@ -46,15 +46,7 @@ else:
         'default': db_config
     }
 
-# Email Configuration - Local Development
-EMAIL_BACKEND = os.getenv(
-    "EMAIL_BACKEND",
-    "django.core.mail.backends.console.EmailBackend"
-)
-DEFAULT_FROM_EMAIL = os.getenv(
-    "DEFAULT_FROM_EMAIL",
-    "notifications@oyopasal.com"
-)
+# Email & Frontend URL Configuration - Inherits dynamic SMTP/Console settings from base.py
 FRONTEND_URL = os.getenv(
     "FRONTEND_URL",
     "http://localhost:3000"

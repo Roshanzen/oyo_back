@@ -133,23 +133,8 @@ def _parse_upload_rows(file_obj) -> list[dict]:
     name = (getattr(file_obj, 'name', '') or '').lower()
     raw_bytes = file_obj.read()
     if name.endswith('.xlsx') or name.endswith('.xls'):
-        try:
-            import openpyxl
-        except ImportError as exc:
-            raise ValueError('XLSX support requires openpyxl on server; please upload .csv or install openpyxl.') from exc
-        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
-        ws = wb.active
-        all_rows = list(ws.iter_rows(values_only=True))
-        if not all_rows:
-            return []
-        headers = [str(h or '').strip().lower() for h in all_rows[0]]
-        parsed = []
-        for r in all_rows[1:]:
-            if not r or not any(cell is not None and str(cell).strip() for cell in r):
-                continue
-            row_dict = {headers[idx]: ('' if idx >= len(r) or r[idx] is None else str(r[idx]).strip()) for idx in range(len(headers)) if headers[idx]}
-            parsed.append(row_dict)
-        return parsed
+        from apps.common.xlsx_utils import parse_xlsx_rows
+        return parse_xlsx_rows(raw_bytes)
 
     text = raw_bytes.decode('utf-8-sig', errors='replace')
     reader = csv.DictReader(io.StringIO(text))

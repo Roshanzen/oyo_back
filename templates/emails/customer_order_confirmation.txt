@@ -1,0 +1,33 @@
+======================================================
+OYOPASAL — ORDER CONFIRMATION
+======================================================
+
+Namaste {{ customer_name }},
+
+Thank you for shopping with OyoPasal! Your order has been confirmed and is being prepared for delivery.
+
+Order Number:   {{ order_number }}
+Order Date:     {{ order_date }}
+Payment Method: {{ payment_method }}
+Delivery To:    {{ delivery_address }}
+{% if delivery_phone %}Phone:          {{ delivery_phone }}{% endif %}
+
+------------------------------------------------------
+ORDERED ITEMS ({{ items|length }})
+------------------------------------------------------
+{% for item in items %}
+* {{ item.product_name }} ({{ item.quantity }}x) — NPR {{ item.total_price }}
+{% endfor %}
+
+------------------------------------------------------
+Subtotal:       NPR {{ subtotal }}
+{% if discount_total and discount_total != '0.00' %}Discount:       -NPR {{ discount_total }}
+{% endif %}Delivery Fee:   FREE
+Total Payable:  NPR {{ grand_total }}
+------------------------------------------------------
+
+Track your order anytime:
+{{ order_tracking_url|safe }}
+
+Need help? Reply to support@oyopasal.com or call 9843118830.
+OyoPasal — Delivered in Minutes, Kathmandu, Nepal

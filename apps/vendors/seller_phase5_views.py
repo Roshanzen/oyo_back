@@ -27,7 +27,7 @@ from apps.settlements.models import (
     VendorWithdrawalRequest,
     WithdrawalStatus,
 )
-from apps.vendors.models import VendorProfile
+from apps.vendors.models import VendorProfile, VendorCustomerContact
 from apps.vendors.seller_views import resolve_authenticated_vendor
 
 
@@ -330,6 +330,173 @@ class SellerFinancialStatementExportView(_RawFileDownloadAPIView):
         return resp
 
 
+def _format_customer_delivery_address(snap: dict) -> str:
+    if not isinstance(snap, dict):
+        return ''
+    parts = [
+        snap.get('tole_street') or snap.get('street') or '',
+        snap.get('ward_number') and f"Ward {snap.get('ward_number')}" or '',
+        snap.get('municipality') or snap.get('area') or '',
+        snap.get('district') or snap.get('city') or '',
+        snap.get('landmark') or '',
+    ]
+    cleaned = [str(p).strip() for p in parts if p and str(p).strip()]
+    return ', '.join(cleaned)
+
+
+def _build_vendor_customers_list(vendor, search_q: str = '', repeat_only: bool = False):
+    suborders = (
+        VendorSubOrder.objects.filter(vendor=vendor)
+        .select_related('parent_order', 'parent_order__customer')
+        .order_by('-created_at')
+    )
+    complaints_qs = (
+        ProductReview.objects.filter(product__vendor=vendor, rating__lte=3)
+        .select_related('product', 'user')
+        .order_by('-created_at')[:60]
+    )
+    complaints_by_user = {}
+    serialized_complaints = []
+    for r in complaints_qs:
+        c_item = {
+            'id': str(r.id),
+            'customer_id': str(r.user_id) if r.user_id else '',
+            'product_name': r.product.name if r.product else 'Product',
+            'customer_name': r.user.full_name if r.user else 'Customer',
+            'rating': r.rating,
+            'title': getattr(r, 'title', '') or '',
+            'comment': r.comment or '',
+            'created_at': r.created_at.isoformat() if r.created_at else None,
+        }
+        serialized_complaints.append(c_item)
+        if r.user_id:
+            complaints_by_user.setdefault(str(r.user_id), []).append(c_item)
+
+    cust_map = {}
+    for so in suborders:
+        parent = so.parent_order
+        if not parent or not parent.customer:
+            continue
+        c_user = parent.customer
+        cid = str(c_user.id)
+        snap = parent.shipping_address_snapshot or {}
+        formatted_addr = _format_customer_delivery_address(snap)
+        if cid not in cust_map:
+            resolved_name = snap.get('recipient_name') or c_user.full_name or c_user.email or 'Customer'
+            reg_dt = getattr(c_user, 'date_joined', None) or getattr(c_user, 'created_at', None)
+            reg_iso = reg_dt.isoformat() if reg_dt else None
+            cust_map[cid] = {
+                'customer_id': cid,
+                'name': resolved_name,
+                'full_name': resolved_name,
+                'email': c_user.email or '',
+                'phone': getattr(parent, 'delivery_phone', '') or c_user.phone_number or '',
+                'delivery_address': formatted_addr,
+                'registration_date': reg_iso,
+                'date_joined': reg_iso,
+                'orders_count': 0,
+                'order_count': 0,
+                'total_spent': 0.0,
+                'last_order_at': so.created_at.isoformat() if so.created_at else None,
+                'is_repeat': False,
+                'is_repeat_customer': False,
+                'recent_orders': [],
+                'orders': [],
+                'complaints': complaints_by_user.get(cid, []),
+            }
+        entry = cust_map[cid]
+        if not entry.get('delivery_address') and formatted_addr:
+            entry['delivery_address'] = formatted_addr
+        entry['orders_count'] += 1
+        entry['order_count'] = entry['orders_count']
+        if so.status not in [OrderStatus.CANCELLED, OrderStatus.FAILED]:
+            entry['total_spent'] = round(entry['total_spent'] + float(so.subtotal or 0), 2)
+        entry['is_repeat'] = entry['orders_count'] > 1
+        entry['is_repeat_customer'] = entry['is_repeat']
+        if len(entry['recent_orders']) < 5:
+            order_row = {
+                'fulfillment_id': str(so.id),
+                'order_id': str(parent.id),
+                'sub_order_number': so.sub_order_number,
+                'order_number': getattr(parent, 'order_number', None) or so.sub_order_number,
+                'status': so.status,
+                'amount': float(so.subtotal or 0),
+                'total': float(so.subtotal or 0),
+                'created_at': so.created_at.isoformat() if so.created_at else None,
+            }
+            entry['recent_orders'].append(order_row)
+            entry['orders'].append(order_row)
+
+    # Merge imported vendor CRM contacts without duplicating existing buyers
+    phone_lookup = {}
+    email_lookup = {}
+    for cid, c_entry in cust_map.items():
+        p_norm = ''.join(ch for ch in (c_entry.get('phone') or '') if ch.isdigit())[-10:]
+        e_norm = (c_entry.get('email') or '').strip().lower()
+        if p_norm:
+            phone_lookup[p_norm] = cid
+        if e_norm:
+            email_lookup[e_norm] = cid
+
+    for contact in VendorCustomerContact.objects.filter(vendor=vendor).order_by('-created_at'):
+        p_norm = ''.join(ch for ch in (contact.phone or '') if ch.isdigit())[-10:]
+        e_norm = (contact.email or '').strip().lower()
+        matched_cid = email_lookup.get(e_norm) if e_norm else None
+        if not matched_cid and p_norm:
+            matched_cid = phone_lookup.get(p_norm)
+        if matched_cid and matched_cid in cust_map:
+            existing = cust_map[matched_cid]
+            if not existing.get('phone') and contact.phone:
+                existing['phone'] = contact.phone
+            if not existing.get('email') and contact.email:
+                existing['email'] = contact.email
+            if not existing.get('delivery_address') and contact.delivery_address:
+                existing['delivery_address'] = contact.delivery_address
+            continue
+        c_key = f"crm-{contact.id}"
+        reg_iso = contact.created_at.isoformat() if contact.created_at else None
+        cust_map[c_key] = {
+            'customer_id': c_key,
+            'name': contact.full_name or contact.email or contact.phone or 'Customer',
+            'full_name': contact.full_name or contact.email or contact.phone or 'Customer',
+            'email': contact.email or '',
+            'phone': contact.phone or '',
+            'delivery_address': contact.delivery_address or '',
+            'registration_date': reg_iso,
+            'date_joined': reg_iso,
+            'orders_count': 0,
+            'order_count': 0,
+            'total_spent': 0.0,
+            'last_order_at': None,
+            'is_repeat': False,
+            'is_repeat_customer': False,
+            'recent_orders': [],
+            'orders': [],
+            'complaints': [],
+            'source': contact.source or 'EXCEL_IMPORT',
+        }
+        if p_norm:
+            phone_lookup[p_norm] = c_key
+        if e_norm:
+            email_lookup[e_norm] = c_key
+
+    all_customers = sorted(cust_map.values(), key=lambda x: x['orders_count'], reverse=True)
+    total_repeat_count = sum(1 for c in all_customers if c['is_repeat'])
+
+    customers = all_customers
+    if search_q:
+        customers = [
+            c for c in customers
+            if search_q in (c.get('full_name') or '').lower()
+            or search_q in (c.get('email') or '').lower()
+            or search_q in (c.get('phone') or '').lower()
+            or search_q in (c.get('delivery_address') or '').lower()
+        ]
+    if repeat_only:
+        customers = [c for c in customers if c.get('is_repeat_customer')]
+    return customers, total_repeat_count, serialized_complaints
+
+
 class SellerCustomersCRMView(APIView):
     """Customer directory, repeat buyers, order history, and complaints/low-rating feedback tracker."""
     permission_classes = [IsAuthenticatedVendor]
@@ -339,101 +506,316 @@ class SellerCustomersCRMView(APIView):
         if err_resp:
             return err_resp
 
-        suborders = (
-            VendorSubOrder.objects.filter(vendor=vendor)
-            .select_related('parent_order', 'parent_order__customer')
-            .order_by('-created_at')
-        )
-        complaints_qs = (
-            ProductReview.objects.filter(product__vendor=vendor, rating__lte=3)
-            .select_related('product', 'user')
-            .order_by('-created_at')[:60]
-        )
-        complaints_by_user = {}
-        serialized_complaints = []
-        for r in complaints_qs:
-            c_item = {
-                'id': str(r.id),
-                'customer_id': str(r.user_id) if r.user_id else '',
-                'product_name': r.product.name if r.product else 'Product',
-                'customer_name': r.user.full_name if r.user else 'Customer',
-                'rating': r.rating,
-                'title': getattr(r, 'title', '') or '',
-                'comment': r.comment or '',
-                'created_at': r.created_at.isoformat() if r.created_at else None,
-            }
-            serialized_complaints.append(c_item)
-            if r.user_id:
-                complaints_by_user.setdefault(str(r.user_id), []).append(c_item)
-
-        cust_map = {}
-        for so in suborders:
-            parent = so.parent_order
-            if not parent or not parent.customer:
-                continue
-            c_user = parent.customer
-            cid = str(c_user.id)
-            snap = parent.shipping_address_snapshot or {}
-            if cid not in cust_map:
-                resolved_name = snap.get('recipient_name') or c_user.full_name or c_user.email or 'Customer'
-                cust_map[cid] = {
-                    'customer_id': cid,
-                    'name': resolved_name,
-                    'full_name': resolved_name,
-                    'email': c_user.email or '',
-                    'phone': getattr(parent, 'delivery_phone', '') or c_user.phone_number or '',
-                    'orders_count': 0,
-                    'order_count': 0,
-                    'total_spent': 0.0,
-                    'last_order_at': so.created_at.isoformat() if so.created_at else None,
-                    'is_repeat': False,
-                    'is_repeat_customer': False,
-                    'recent_orders': [],
-                    'orders': [],
-                    'complaints': complaints_by_user.get(cid, []),
-                }
-            entry = cust_map[cid]
-            entry['orders_count'] += 1
-            entry['order_count'] = entry['orders_count']
-            if so.status not in [OrderStatus.CANCELLED, OrderStatus.FAILED]:
-                entry['total_spent'] = round(entry['total_spent'] + float(so.subtotal or 0), 2)
-            entry['is_repeat'] = entry['orders_count'] > 1
-            entry['is_repeat_customer'] = entry['is_repeat']
-            if len(entry['recent_orders']) < 5:
-                order_row = {
-                    'sub_order_number': so.sub_order_number,
-                    'order_number': getattr(parent, 'order_number', None) or so.sub_order_number,
-                    'status': so.status,
-                    'amount': float(so.subtotal or 0),
-                    'total': float(so.subtotal or 0),
-                    'created_at': so.created_at.isoformat() if so.created_at else None,
-                }
-                entry['recent_orders'].append(order_row)
-                entry['orders'].append(order_row)
-
-        all_customers = sorted(cust_map.values(), key=lambda x: x['orders_count'], reverse=True)
-        total_repeat_count = sum(1 for c in all_customers if c['is_repeat'])
-
         search_q = (request.query_params.get('search') or '').strip().lower()
         repeat_only = str(request.query_params.get('repeat_only') or '').lower() == 'true'
-        customers = all_customers
-        if search_q:
-            customers = [
-                c for c in customers
-                if search_q in (c.get('full_name') or '').lower()
-                or search_q in (c.get('email') or '').lower()
-                or search_q in (c.get('phone') or '').lower()
-            ]
-        if repeat_only:
-            customers = [c for c in customers if c.get('is_repeat_customer')]
+        customers, total_repeat_count, serialized_complaints = _build_vendor_customers_list(
+            vendor, search_q=search_q, repeat_only=repeat_only
+        )
+        total_count = len(customers)
+
+        page_raw = request.query_params.get('page')
+        page_size_raw = request.query_params.get('page_size')
+        page = 1
+        page_size = total_count or 1
+        if page_raw is not None or page_size_raw is not None:
+            try:
+                page = max(1, int(page_raw or 1))
+                page_size = max(1, min(200, int(page_size_raw or 20)))
+            except (TypeError, ValueError):
+                page = 1
+                page_size = 20
+            start = (page - 1) * page_size
+            paged_customers = customers[start : start + page_size]
+        else:
+            paged_customers = customers
 
         return Response({
             'success': True,
-            'count': len(customers),
+            'count': total_count,
+            'page': page,
+            'page_size': page_size,
             'repeat_count': total_repeat_count,
-            'customers': customers,
+            'customers': paged_customers,
             'complaints': serialized_complaints[:30],
         })
+
+
+class SellerCustomersExportView(APIView):
+    """Export filtered vendor CRM customers as genuine Excel (.xlsx) or CSV."""
+    permission_classes = [IsAuthenticatedVendor]
+
+    def get(self, request):
+        vendor, err_resp = resolve_authenticated_vendor(request)
+        if err_resp:
+            return err_resp
+
+        search_q = (request.query_params.get('search') or '').strip().lower()
+        repeat_only = str(request.query_params.get('repeat_only') or '').lower() == 'true'
+        fmt = (request.query_params.get('file_format') or request.query_params.get('export_format') or 'xlsx').strip().lower()
+        customers, _, _ = _build_vendor_customers_list(
+            vendor, search_q=search_q, repeat_only=repeat_only
+        )
+
+        headers = [
+            'Full Name',
+            'Mobile / Phone',
+            'Email Address',
+            'Delivery Address',
+            'Registration Date',
+            'Order Count',
+            'Total Spent (NPR)',
+            'Repeat Customer',
+            'Last Order Date',
+        ]
+        rows = []
+        for c in customers:
+            reg = (c.get('registration_date') or '')[:10] or 'Not provided'
+            last_ord = (c.get('last_order_at') or '')[:10] or 'Not provided'
+            rows.append([
+                c.get('full_name') or 'Not provided',
+                c.get('phone') or 'Not provided',
+                c.get('email') or 'Not provided',
+                c.get('delivery_address') or 'Not provided',
+                reg,
+                int(c.get('orders_count') or 0),
+                float(c.get('total_spent') or 0.0),
+                'Yes' if c.get('is_repeat_customer') else 'No',
+                last_ord,
+            ])
+
+        if fmt == 'csv':
+            import csv
+            import io
+            sio = io.StringIO()
+            writer = csv.writer(sio)
+            writer.writerow(headers)
+            writer.writerows(rows)
+            resp = HttpResponse(sio.getvalue().encode('utf-8-sig'), content_type='text/csv; charset=utf-8')
+            resp['Content-Disposition'] = f'attachment; filename="oyopasal_customers_{vendor.slug}.csv"'
+            return resp
+
+        from apps.common.xlsx_utils import XLSX_MIME, build_xlsx_bytes
+        xlsx_bytes = build_xlsx_bytes('Customers', headers, rows)
+        resp = HttpResponse(xlsx_bytes, content_type=XLSX_MIME)
+        resp['Content-Disposition'] = f'attachment; filename="oyopasal_customers_{vendor.slug}.xlsx"'
+        return resp
+
+
+def _parse_customer_import_rows(uploaded_file) -> list[dict]:
+    """Parse .xlsx or .csv customer sheet into normalized row dicts using repo xlsx_utils."""
+    filename = (getattr(uploaded_file, 'name', '') or '').lower()
+    raw_bytes = uploaded_file.read()
+    if not raw_bytes:
+        raise ValueError('Uploaded file is empty.')
+
+    row_dicts: list[dict[str, str]] = []
+    if filename.endswith('.csv'):
+        text = None
+        for enc in ('utf-8-sig', 'utf-8', 'latin-1'):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise ValueError('Could not decode CSV file as UTF-8.')
+        reader = csv.reader(io.StringIO(text))
+        rows_raw = [[str(cell or '').strip() for cell in row] for row in reader if any(str(cell or '').strip() for cell in row)]
+        if len(rows_raw) < 2:
+            raise ValueError('File must include a header row and at least one customer row.')
+        headers = [h.strip().lower() for h in rows_raw[0]]
+        for row in rows_raw[1:]:
+            row_dicts.append({
+                headers[idx]: (row[idx].strip() if idx < len(row) else '')
+                for idx in range(len(headers))
+                if headers[idx]
+            })
+    elif filename.endswith('.xlsx') or filename.endswith('.xlsm'):
+        from apps.common.xlsx_utils import parse_xlsx_rows
+        row_dicts = parse_xlsx_rows(raw_bytes)
+        if not row_dicts:
+            raise ValueError('File must include a header row and at least one customer row.')
+    else:
+        raise ValueError('Unsupported file format. Please upload an Excel (.xlsx) or CSV (.csv) file.')
+
+    all_headers = list(dict.fromkeys(k for d in row_dicts for k in d.keys()))
+
+    def _find_col(aliases: tuple[str, ...], exclude: tuple[str, ...] = ()) -> str | None:
+        normalized = [(h, h.replace('_', ' ').replace('-', ' ').strip()) for h in all_headers]
+        for alias in aliases:
+            for orig, norm in normalized:
+                if norm == alias and not any(ex in norm for ex in exclude):
+                    return orig
+        for alias in aliases:
+            for orig, norm in normalized:
+                if alias in norm and not any(ex in norm for ex in exclude):
+                    return orig
+        return None
+
+    name_col = _find_col(('full name', 'customer name', 'name'))
+    phone_col = _find_col(('mobile / phone', 'mobile', 'phone', 'contact', 'tel'))
+    email_col = _find_col(('email address', 'email', 'e-mail', 'mail'))
+    addr_col = _find_col(('delivery address', 'street address', 'address', 'location', 'city'), exclude=('email', 'mail'))
+    notes_col = _find_col(('notes', 'note', 'remarks', 'comment'))
+
+    if name_col is None and phone_col is None and email_col is None:
+        raise ValueError(
+            'Could not detect customer columns. Expected headers like: Full Name, Mobile / Phone, Email Address, Delivery Address.'
+        )
+
+    parsed: list[dict] = []
+    for row_num, rdict in enumerate(row_dicts, start=2):
+        def _val(col: str | None) -> str:
+            if not col:
+                return ''
+            v = str(rdict.get(col) or '').strip()
+            return '' if v.lower() in {'not provided', 'n/a', 'none', '-'} else v
+
+        parsed.append({
+            'row_num': row_num,
+            'full_name': _val(name_col)[:150],
+            'phone': _val(phone_col)[:32],
+            'email': _val(email_col)[:254],
+            'delivery_address': _val(addr_col)[:255],
+            'notes': _val(notes_col)[:500],
+        })
+    return parsed
+
+
+class SellerCustomersImportTemplateView(APIView):
+    """Download sample Excel (.xlsx) template for Vendor Customer CRM import."""
+    permission_classes = [IsAuthenticatedVendor]
+
+    def get(self, request):
+        vendor, err_resp = resolve_authenticated_vendor(request)
+        if err_resp:
+            return err_resp
+
+        from apps.common.xlsx_utils import XLSX_MIME, build_xlsx_bytes
+        headers = ['Full Name', 'Mobile / Phone', 'Email Address', 'Delivery Address', 'Notes']
+        sample_rows = [
+            ['Sita Sharma', '9841000001', 'sita@example.com', 'Koteshwor-32, Kathmandu', 'VIP Repeat Buyer'],
+        ]
+        xlsx_bytes = build_xlsx_bytes('Customer Import Template', headers, sample_rows)
+        resp = HttpResponse(xlsx_bytes, content_type=XLSX_MIME)
+        resp['Content-Disposition'] = f'attachment; filename="oyopasal_customer_import_template.xlsx"'
+        return resp
+
+
+class SellerCustomersImportView(APIView):
+    """Import or update vendor CRM customer contacts from an Excel (.xlsx) or CSV (.csv) sheet."""
+    permission_classes = [IsAuthenticatedVendor]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        vendor, err_resp = resolve_authenticated_vendor(request)
+        if err_resp:
+            return err_resp
+
+        uploaded = request.FILES.get('file')
+        if not uploaded:
+            return Response(
+                {'success': False, 'message': 'Please attach an Excel (.xlsx) or CSV file.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if getattr(uploaded, 'size', 0) > 5 * 1024 * 1024:
+            return Response(
+                {'success': False, 'message': 'File size exceeds 5 MB limit.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            rows = _parse_customer_import_rows(uploaded)
+        except Exception as exc:
+            return Response(
+                {'success': False, 'message': str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.core.validators import validate_email
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        imported_count = 0
+        updated_count = 0
+        skipped_count = 0
+        errors: list[str] = []
+
+        with transaction.atomic():
+            for row in rows:
+                full_name = row['full_name']
+                phone = row['phone']
+                email = row['email']
+                address = row['delivery_address']
+                notes = row['notes']
+
+                if not (full_name or phone or email):
+                    skipped_count += 1
+                    continue
+
+                if email:
+                    try:
+                        validate_email(email)
+                    except DjangoValidationError:
+                        errors.append(f"Row {row['row_num']}: invalid email '{email}' skipped.")
+                        skipped_count += 1
+                        continue
+
+                if not full_name:
+                    full_name = email.split('@')[0] if email else phone
+
+                existing = None
+                if email:
+                    existing = VendorCustomerContact.objects.filter(
+                        vendor=vendor, email__iexact=email
+                    ).first()
+                if not existing and phone:
+                    existing = VendorCustomerContact.objects.filter(
+                        vendor=vendor, phone=phone
+                    ).first()
+
+                if existing:
+                    changed = []
+                    if full_name and existing.full_name != full_name:
+                        existing.full_name = full_name
+                        changed.append('full_name')
+                    if phone and existing.phone != phone:
+                        existing.phone = phone
+                        changed.append('phone')
+                    if email and existing.email != email:
+                        existing.email = email
+                        changed.append('email')
+                    if address and existing.delivery_address != address:
+                        existing.delivery_address = address
+                        changed.append('delivery_address')
+                    if notes and existing.notes != notes:
+                        existing.notes = notes
+                        changed.append('notes')
+                    if changed:
+                        existing.save(update_fields=changed + ['updated_at'])
+                    updated_count += 1
+                else:
+                    VendorCustomerContact.objects.create(
+                        vendor=vendor,
+                        full_name=full_name,
+                        phone=phone,
+                        email=email,
+                        delivery_address=address,
+                        notes=notes,
+                        source='EXCEL_IMPORT',
+                    )
+                    imported_count += 1
+
+        return Response(
+            {
+                'success': True,
+                'imported_count': imported_count,
+                'updated_count': updated_count,
+                'skipped_count': skipped_count,
+                'errors': errors[:20],
+                'message': f'Imported {imported_count} new contact(s) and updated {updated_count} existing contact(s).',
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class SellerMarketingView(APIView):

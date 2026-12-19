@@ -116,3 +116,25 @@ class StaffProfile(BaseModel):
     def __str__(self):
         return f"Staff: {self.user.email} - {self.department}"
 
+
+class SellerPasswordResetOTP(BaseModel):
+    """Stores short-lived 6-digit OTPs for seller forgot-password verification."""
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name='seller_reset_otps',
+    )
+    target_email = models.EmailField()
+    otp_code = models.CharField(max_length=10)
+    expires_at = models.DateTimeField(db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    is_used = models.BooleanField(default=False, db_index=True)
+
+    class Meta:
+        verbose_name = 'Seller Password Reset OTP'
+        verbose_name_plural = 'Seller Password Reset OTPs'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"SellerOTP({self.user.username or self.user.email} -> {self.target_email})"
+
